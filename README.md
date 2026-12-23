@@ -52,6 +52,8 @@ Phép thử dùng trang mô phỏng và thư mục tạm để kiểm tra giới
 
 ## Lịch chờ và tạm dừng
 
+- Chạy nền gặp `Xác minh / Popup` sẽ nhường lượt ngay cho tác vụ đã đến hạn. Tác vụ bị chặn được hẹn lại sau 120 giây nếu chưa có lịch chờ từ website. Chế độ `--show` vẫn cho xử lý thủ công.
+
 - Chương trình lưu đồng hồ từ 1 giây đến 24 giờ và cộng 2 giây dự phòng. Khi đồng hồ biến mất, mốc đã thấy vẫn được giữ. Đồng hồ chờ không được tính là xác nhận thành công.
 - Một lượt có giới hạn 720 giây hoặc 120 giây không đổi trạng thái. Riêng bước chọn tài khoản khi chạy nền có giới hạn cộng dồn 120 giây qua các lần tải lại. Nếu không tìm được một lựa chọn rõ ràng, ứng dụng nhường lượt rồi hẹn thử lại sau 120 giây. Các thao tác đọc và đóng trang có thể cần thêm thời gian.
 - Chế độ nền giữ trạng thái tạm dừng qua lần khởi động lại. Dùng `--show` với cùng thư mục dữ liệu để tiếp tục trên giao diện. Nếu mọi tác vụ đã tạm dừng, tiến trình nền sẽ chờ và vẫn nhận lệnh dừng.

@@ -50,6 +50,41 @@ class Scheduling(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(entry["due"], 10120 + clock[0])
         self.assertEqual(main.eligible(jobs, data, {}, 1, 10000 + clock[0]), jobs[1:2])
 
+    async def test_popup_releases_slot_without_sleep(self):
+        jobs = main.jobs(main.load_config())
+        popup = dict(snapshot(), step="Xác minh / Popup")
+        for job in jobs:
+            with self.subTest(key=job["key"]), tempfile.TemporaryDirectory() as folder:
+                data = {j["key"]: {"due": 0} for j in jobs}
+                entry = data[job["key"]]
+                page = Mock(is_closed=Mock(return_value=False), goto=AsyncMock())
+                with patch.object(main, "read", AsyncMock(return_value=popup)), \
+                        patch.object(main, "asyncio", Mock(sleep=AsyncMock(side_effect=AssertionError))), \
+                        patch.object(main, "log"):
+                    start = main.time.time()
+                    await main.run_job(job, page, entry, Path(folder), Mock(), False, False)
+                self.assertIn("nhường lượt", entry["step"])
+                self.assertGreaterEqual(entry["due"], start + 120)
+                self.assertEqual(entry["ok"], 0)
+                next_job, = main.eligible(jobs, data, {}, 1, start)
+                self.assertNotEqual(next_job["key"], job["key"])
+
+    async def test_popup_preserves_deadline_and_manual_mode(self):
+        job = main.jobs(main.load_config())[0]
+        page = Mock(is_closed=Mock(return_value=False), goto=AsyncMock())
+        popup = dict(snapshot(), step="Xác minh / Popup")
+        for show in (False, True):
+            with self.subTest(show=show), tempfile.TemporaryDirectory() as folder:
+                reads = [popup, snapshot(1200), snapshot(), snapshot()] if show else [snapshot(1200), popup, snapshot()]
+                entry = {}
+                sleep = AsyncMock()
+                with patch.object(main, "read", AsyncMock(side_effect=reads)), \
+                        patch.object(main, "asyncio", Mock(sleep=sleep)), patch.object(main, "log"), \
+                        patch.object(main, "time", Mock(time=lambda: 1000, monotonic=Mock(side_effect=[0, 1, 2, 8, 9]))):
+                    await main.run_job(job, page, entry, Path(folder), Mock(), show, False)
+                self.assertEqual(entry["due"], 2202)
+                self.assertEqual(sleep.await_count, 2 if show else 1)
+
     async def test_pause_survives_restart(self):
         cfg = main.load_config()
         data = {j["key"]: dict(target=j["target"], paused=True, due=0) for j in main.jobs(cfg)}
@@ -126,6 +161,16 @@ class OfflineBrowser(unittest.IsolatedAsyncioTestCase):
                         main.observe({}, entry, status, 0, 1000)
                         self.assertEqual(entry["due"], 2202)
                         await page.close()
+                    html = "<main>Verify you are human</main>"
+                    page = await asyncio.wait_for(ctx.new_page(), 10)
+                    for j in jobs:
+                        with self.subTest(prompt=j["key"]):
+                            entry = {}
+                            await asyncio.wait_for(main.run_job(
+                                j, page, entry, Path(tmp), Mock(), False, True), 10)
+                            self.assertIn("Xác minh / Popup, nhường lượt", entry["step"])
+                            self.assertEqual(page.url, "about:blank")
+                    await asyncio.wait_for(page.close(), 10)
                     for j in [j for j in jobs if j["service"] == "follow"]:
                         page = await ctx.new_page()
                         # Exercise the actual userscript in an offline document.

@@ -255,6 +255,9 @@ async def watch(item, entry, save_state, show, test):
                 item["protected"] = item["due"]
             if status["paused"] and not show:
                 return "Đã dừng trong badge, mở chế độ xem để tiếp tục"
+            if not show and status["step"] == "Xác minh / Popup":
+                # Leave the prompt untouched. Finish normally to save any site deadline.
+                return "Xác minh / Popup, nhường lượt"
         if "wait" in item:
             if test or now - item["wait"] >= PAUSE:
                 return "Chờ lượt tiếp theo"
