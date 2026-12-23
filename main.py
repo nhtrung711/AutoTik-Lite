@@ -8,6 +8,7 @@ import re
 import sys
 import tempfile
 import time
+import urllib.request
 from datetime import datetime
 from contextlib import contextmanager
 
@@ -31,6 +32,37 @@ FIELDS = ("step", "metric", "ok", "errors", "last", "alert", "info", "reloads")
 
 def log(*items):
     print(datetime.now().strftime("%H:%M:%S"), *items, flush=True)
+
+def _tg_prefix():
+    name = (os.getenv("SERVICE_NAME") or os.getenv("AUTOTIK_SITE") or "AutoTik").strip()
+    return f"[{name}]"
+
+def send_telegram_sync(message):
+    token = (os.getenv("TG_BOT_TOKEN") or "").strip()
+    chat_id = (os.getenv("TG_CHAT_ID") or "").strip()
+    if not token or not chat_id:
+        return
+    url = f"https://api.telegram.org/bot{token}/sendMessage"
+    payload = json.dumps({
+        "chat_id": chat_id,
+        "text": f"{_tg_prefix()} {message}",
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            resp.read()
+    except Exception as exc:
+        log("[TG] Không gửi được:", type(exc).__name__, str(exc)[:100])
+
+async def send_telegram(message):
+    if not os.getenv("TG_BOT_TOKEN") or not os.getenv("TG_CHAT_ID"):
+        return
+    await asyncio.to_thread(send_telegram_sync, message)
 
 def save(path, data):
     tmp = path.with_suffix(".tmp")
@@ -346,14 +378,19 @@ async def watch(item, entry, save_state, show, test):
 
 async def run_job(job, page, entry, folder, save_state, show, test, protect=None):
     start = time.monotonic()
+    prev_ok = entry.get("ok") if isinstance(entry.get("ok"), int) else 0
     item = dict(page=page, job=job, folder=folder, start=start, changed=start, last_log=0)
     item["protect"] = protect
     reason, delay = "Đã dừng", 0
     readable = True
+    cancelled = False
     log(job["key"], "· Mở trang")
     try:
         reason = await watch(item, entry, save_state, show, test)
         delay = 120
+    except asyncio.CancelledError:
+        cancelled = True
+        raise
     except (BrowserError, asyncio.TimeoutError, RuntimeError) as exc:
         if test:
             raise
@@ -390,6 +427,20 @@ async def run_job(job, page, entry, folder, save_state, show, test, protect=None
                     await asyncio.wait_for(page.close(), 5)
                 except (BrowserError, asyncio.TimeoutError):
                     pass
+        if not test and not cancelled:
+            wait_text = "Đang tạm dừng" if paused else f"Chờ {remaining // 60}p{remaining % 60:02d}s"
+            cur_ok = entry.get("ok")
+            gained = (cur_ok - prev_ok) if isinstance(cur_ok, int) else 0
+            if gained > 0:
+                icon = "✅"
+                ok_text = f"Xác nhận: {cur_ok} (+{gained})"
+            elif paused or reason != "Chờ lượt tiếp theo":
+                icon = "⚠️"
+                ok_text = f"Xác nhận: {cur_ok if cur_ok is not None else '—'}"
+            else:
+                icon = "🕒"
+                ok_text = f"Xác nhận: {cur_ok if cur_ok is not None else '—'}"
+            await send_telegram(f"{icon} {job['key']}\n{reason} · {wait_text}\n{ok_text}")
 
 
 class ScheduleError(Exception):
@@ -415,6 +466,8 @@ async def coordinated_job(schedule, lease, job, page, entry, folder, save_state,
 async def run(pw, cfg, folder, show=False, test=False, schedule=None):
     queue = jobs(cfg, show)
     log("Website:", ", ".join(cfg["sites"]), "·", len(queue), "tác vụ")
+    if not test:
+        await send_telegram(f"🚀 Đã khởi động tool\nWebsite: {', '.join(cfg['sites'])} · {len(queue)} tác vụ")
     state_file = folder / "status.json"
     data = json.loads(state_file.read_text(encoding="utf8")) if state_file.exists() else {}
     for j in queue:
@@ -528,5 +581,5 @@ if __name__=="__main__":
         log("Đã dừng")
     except (BrowserError,ValueError,OSError,RuntimeError,KeyError,ScheduleError) as err:
         log("Không thể chạy:",err)
+        send_telegram_sync(f"❌ Tool dừng do lỗi: {err}")
         sys.exit(1)
-
