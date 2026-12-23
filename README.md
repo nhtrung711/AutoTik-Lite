@@ -50,6 +50,23 @@ Sau khi cài đặt, có thể chạy lại phép thử từ PowerShell trong th
 
 Phép thử dùng trang mô phỏng và thư mục tạm để kiểm tra giới hạn số trang, lịch chờ và việc đọc lại trạng thái. Kết quả `PASS` chỉ xác nhận các bước mô phỏng. Phép thử không gửi yêu cầu đến hai website.
 
+## Lịch chờ và tạm dừng
+
+- Chương trình lưu đồng hồ từ 1 giây đến 24 giờ và cộng 2 giây dự phòng. Khi đồng hồ biến mất, mốc đã thấy vẫn được giữ. Đồng hồ chờ không được tính là xác nhận thành công.
+- Một lượt có giới hạn 720 giây hoặc 120 giây không đổi trạng thái. Riêng bước chọn tài khoản khi chạy nền có giới hạn cộng dồn 120 giây qua các lần tải lại. Nếu không tìm được một lựa chọn rõ ràng, ứng dụng nhường lượt rồi hẹn thử lại sau 120 giây. Các thao tác đọc và đóng trang có thể cần thêm thời gian.
+- Chế độ nền giữ trạng thái tạm dừng qua lần khởi động lại. Dùng `--show` với cùng thư mục dữ liệu để tiếp tục trên giao diện. Nếu mọi tác vụ đã tạm dừng, tiến trình nền sẽ chờ và vẫn nhận lệnh dừng.
+- Để chạy kiểm thử ngoại tuyến sau khi cài Chromium, dùng `python -m unittest discover -s tests -v`. Bài kiểm thử tích hợp Redis chỉ chạy khi có `TEST_REDIS_URL` trỏ tới cơ sở dữ liệu thử nghiệm riêng.
+
+## Lịch chung tùy chọn
+
+Mặc định mỗi máy có lịch riêng. `AUTOTIK_SITE` giới hạn một tên miền. Để chống chạy trùng khi nhiều máy có cùng tác vụ, cần cấu hình cùng một Redis trên **tất cả** các máy liên quan. Không có dịch vụ Redis nào được tự động tạo.
+
+1. Dừng các phiên xử lý trùng và đợi hết các lịch chờ cũ. Chương trình không nhập lịch cục bộ cũ vào Redis.
+2. Dùng biến môi trường bí mật `AUTOTIK_REDIS_URL` trỏ tới cùng cơ sở dữ liệu hỗ trợ Lua. Dùng kết nối TLS `rediss://` giữa các máy, bật lưu bền vững và tránh chính sách xóa khóa khi thiếu bộ nhớ. Không lưu URL chứa mật khẩu trong Git. Compose chuyển biến từ môi trường chạy vào container.
+3. Tạo lại container sau khi thay đổi biến và kiểm tra dòng `Lịch chung Redis` trên từng máy. Dòng `Lịch cục bộ` cho biết máy đó vẫn có thể chạy trùng. Khi đã khai báo Redis nhưng kết nối lỗi, chương trình dừng thay vì tự chuyển sang lịch riêng.
+
+Khóa theo website, dịch vụ và mã băm mục tiêu. Phiên khác chờ khi đã có chủ hoặc còn thời gian chờ. Khóa ban đầu hết hạn sau 17 phút nếu tiến trình chết, có thể lâu hơn nếu đã ghi nhận đồng hồ dài. Sau khi hoàn tất, lịch dùng thời gian chờ còn lại, tối thiểu 15 giây. Mất dữ liệu Redis hoặc tiến trình bị treo quá thời hạn khóa có thể làm mất bảo đảm loại trừ. Lịch chung không đồng bộ hồ sơ trình duyệt, số liệu thống kê hay nút tạm dừng trên từng máy.
+
 ## Docker Compose
 
 Từ thư mục chứa [compose.yaml](./compose.yaml), chạy hai lệnh sau để khởi động và xem nhật ký.

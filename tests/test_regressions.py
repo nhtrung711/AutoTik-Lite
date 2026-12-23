@@ -1,0 +1,152 @@
+"""No production pages or credentials. Redis integration uses an isolated test DB."""
+import asyncio
+import json
+import os
+import tempfile
+import unittest
+import uuid
+from pathlib import Path
+from unittest.mock import AsyncMock, Mock, patch
+
+import main
+import coordinator
+from test_runner import snapshot
+
+
+class Scheduling(unittest.IsolatedAsyncioTestCase):
+    def test_timer_limits_and_persistence(self):
+        for seconds in (1, 899, 900, 901, 1200, 3600, 86400):
+            with self.subTest(seconds=seconds):
+                item, entry = {}, {}
+                main.observe(item, entry, snapshot(seconds), 0, 1000)
+                main.observe(item, entry, snapshot(), 2, 1002)
+                self.assertEqual(entry["due"], 1002 + seconds)
+                self.assertEqual(item["wait"], 0)
+        for invalid in (0, -1, True, "900", 86401):
+            entry = {}
+            main.observe({}, entry, snapshot(invalid), 0, 1000)
+            self.assertEqual(entry["due"], 0)
+
+    async def test_choose_yields_after_repeated_reloads(self):
+        jobs = main.jobs(main.load_config())
+        data = {job["key"]: {"due": 0} for job in jobs}
+        first = jobs[0]
+        entry = data[first["key"]]
+        clock = [0]
+        def status(*args, **kwargs):
+            t = int(clock[0])
+            return dict(snapshot(errors=t), reloads=t // 50,
+                        step="Tải lại trang" if t % 50 < 4 else "Chọn tài khoản")
+        async def sleep(seconds):
+            clock[0] += seconds
+        page = Mock(is_closed=Mock(return_value=False), goto=AsyncMock())
+        fake = Mock(monotonic=lambda: clock[0], time=lambda: 10000 + clock[0])
+        with tempfile.TemporaryDirectory() as folder, patch.object(main, "log"), \
+                patch.object(main, "read", AsyncMock(side_effect=status)), \
+                patch.object(main, "time", fake), patch.object(main, "asyncio", Mock(sleep=sleep)):
+            await main.run_job(first, page, entry, Path(folder), Mock(), False, False)
+        self.assertIn("nhường lượt", entry["step"])
+        self.assertTrue(120 <= clock[0] < 150)
+        self.assertEqual(entry["due"], 10120 + clock[0])
+        self.assertEqual(main.eligible(jobs, data, {}, 1, 10000 + clock[0]), jobs[1:2])
+
+    async def test_pause_survives_restart(self):
+        cfg = main.load_config()
+        data = {j["key"]: dict(target=j["target"], paused=True, due=0) for j in main.jobs(cfg)}
+        with tempfile.TemporaryDirectory() as tmp, patch.object(main, "launch", AsyncMock()) as launch:
+            folder = Path(tmp)
+            main.save(folder/"status.json", data)
+            async def stop(_):
+                (folder/"STOP").touch()
+            with patch.object(main, "asyncio", Mock(sleep=stop, gather=asyncio.gather)):
+                await main.run(None, cfg, folder)
+            launch.assert_not_called()
+            self.assertEqual(json.loads((folder/"status.json").read_text()), data)
+
+    async def test_unreachable_schedule_does_not_start_browser(self):
+        schedule = Mock(reserve=AsyncMock(side_effect=ConnectionError))
+        with tempfile.TemporaryDirectory() as folder, patch.object(main, "launch", AsyncMock()) as launch:
+            with self.assertRaisesRegex(RuntimeError, "lịch chung"):
+                await main.run(None, main.load_config(), Path(folder), schedule=schedule)
+            launch.assert_not_called()
+
+    @unittest.skipUnless(os.getenv("TEST_REDIS_URL"), "requires disposable Redis")
+    async def test_three_workers_one_owner(self):
+        job = dict(key="test/" + uuid.uuid4().hex, target="example", service="follow")
+        async with coordinator.connect(os.environ["TEST_REDIS_URL"]) as sched:
+            results = await asyncio.gather(*(sched.reserve(job, 60) for _ in range(3)))
+            leases = [lease for wait, lease in results if wait == 0]
+            self.assertEqual(len(leases), 1)
+            await sched.protect(leases[0], 1200)
+            self.assertGreater(await sched.client.ttl(leases[0][0]), 1190)
+            await sched.cooldown(leases[0], 1200)
+            with self.assertRaises(RuntimeError):
+                await sched.cooldown(leases[0], 10)
+            wait, _ = await sched.reserve(job, 60)
+            self.assertTrue(1198 <= wait <= 1200)
+
+
+    async def test_shared_wait_skips_navigation(self):
+        schedule = Mock(reserve=AsyncMock(return_value=(1200, None)))
+        cfg = dict(main.load_config(), services=["follow"], sites=[main.SITES[0]])
+        with tempfile.TemporaryDirectory() as tmp, patch.object(main, "launch", AsyncMock()) as launch:
+            folder = Path(tmp)
+            async def stop(_):
+                (folder/"STOP").touch()
+            with patch.object(main, "asyncio", Mock(sleep=stop, gather=asyncio.gather)):
+                await main.run(None, cfg, folder, schedule=schedule)
+            launch.assert_not_called()
+            state = json.loads((folder/"status.json").read_text())
+            self.assertGreater(next(iter(state.values()))["due"], main.time.time() + 1190)
+
+
+class OfflineBrowser(unittest.IsolatedAsyncioTestCase):
+    async def test_account_and_timers(self):
+        cfg = dict(main.load_config(), username="test.711")
+        jobs = main.jobs(cfg)
+        with tempfile.TemporaryDirectory() as tmp:
+            async with main.async_playwright() as pw:
+                ctx = await main.launch(pw, cfg, Path(tmp), test=True)
+                html = ""
+                async def fixture(route):
+                    if route.request.resource_type == "document" and route.request.url in {j["url"] for j in jobs}:
+                        await route.fulfill(status=200, content_type="text/html", body=html)
+                    else:
+                        await route.abort()
+                await ctx.route("**/*", fixture)
+                try:
+                    for j in jobs:
+                        page = await ctx.new_page()
+                        html = '<main>Your next free turn in 20:00</main>'
+                        await page.goto(j["url"])
+                        await main.read(page, j)
+                        await page.wait_for_function("window.__autotikLiteRead?.(false)?.seconds === 1200", timeout=5000)
+                        status = await main.read(page, j)
+                        entry = {}
+                        main.observe({}, entry, status, 0, 1000)
+                        self.assertEqual(entry["due"], 2202)
+                        await page.close()
+                    for j in [j for j in jobs if j["service"] == "follow"]:
+                        page = await ctx.new_page()
+                        # Exercise the actual userscript in an offline document.
+                        cases = [
+                            ('<button>@test.<span>711</span></button>', 1),
+                            ('<div><span>@</span> <span>TEST.711</span><button>Select</button></div>', 1),
+                            ('<button>test.711</button>', 1),
+                            ('<button>@test.7112</button>', 0),
+                            ('<button disabled>@test.711</button>', 0),
+                            ('<button>@test.711 @other</button>', 0),
+                            ('<button>@test.711</button><button>@test.711</button>', 0),
+                            ('<button hidden>@test.711</button>', 0),
+                        ]
+                        for markup, expected in cases:
+                            with self.subTest(job=j["key"], markup=markup):
+                                html = '<h2>Choose your account</h2>' + markup
+                                await page.goto(j["url"])
+                                await page.evaluate("() => {window.clicks=0; document.onclick=()=>window.clicks++}")
+                                await main.read(page, j)
+                                await page.wait_for_function("window.__autotikLiteRead?.(false)?.step === 'Chọn tài khoản'", timeout=4000)
+                                self.assertEqual(await page.evaluate("window.clicks"), expected)
+                        await page.close()
+                finally:
+                    await ctx.close()

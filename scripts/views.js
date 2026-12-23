@@ -1354,7 +1354,7 @@
                 if (!deadline || Math.abs(target - deadline) > 800) setDeadline(target);
             }
             setStep(
-                done ? 'Chờ đồng hồ (sau khi gửi)' : 'Chờ đồng hồ (giới hạn 15p)',
+                done ? 'Chờ đồng hồ (sau khi gửi)' : 'Chờ đồng hồ (giới hạn theo trang)',
                 'Đang đồng bộ theo đồng hồ web...'
             );
             return showWait(now, true);
@@ -1376,7 +1376,7 @@
         }
         if(storedBreakUntil() || storedBreakTried())clearBreakState();
         if(deadline>now && !readyToSend && seconds!==0){
-            setStep(done?'Chờ đồng hồ (sau khi gửi)':'Chờ đồng hồ (giới hạn 15p)','Đang chờ theo giờ của lượt này');
+            setStep(done?'Chờ đồng hồ (sau khi gửi)':'Chờ đồng hồ (giới hạn theo trang)','Đang chờ theo giờ của lượt này');
             return showWait(now);
         }
 

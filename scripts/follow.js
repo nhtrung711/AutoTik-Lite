@@ -800,7 +800,7 @@
             detail = '@' + USER + (stage && !phases ? '  ·  Bước ' + stage[1] : '');
             if (currentStatus.includes('Xử lý lâu')) detail += '  ·  Xử lý lâu';
         } else if (wait) {
-            detail = '@' + USER + (currentStep.includes('sau khi gửi') ? '  ·  Web báo đã gửi' : '  ·  Giới hạn 15 phút');
+            detail = '@' + USER + (currentStep.includes('sau khi gửi') ? '  ·  Web báo đã gửi' : '  ·  Giới hạn theo trang');
         }
         putText(statusNode, idle() ? '@'+USER+' · Tạm ngưng thao tác' : detail);
         putText(errorNode, error);
@@ -1112,73 +1112,62 @@
         input.dispatchEvent(new Event('change', { bubbles: true }));
     }
 
+    // Only match a complete handle. A label can span multiple nested nodes.
     function findAccountCard() {
-        const needle = USER.toLowerCase();
+        const clean = text => normalize(text.replace(/[\u200B-\u200D\u2060\uFEFF]/g, ''))
+            .replace(/@\s+(?=[\w.])/g, '@').toLowerCase();
+        const rows = new Set();
         const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
-        const seeds = [];
-
         for (let node; (node = walker.nextNode());) {
-            const data = (node.data || '').toLowerCase();
-            if (!data.includes(needle)) continue;
-            const parent = node.parentElement;
-            if (parent && visible(parent)) seeds.push(parent);
-        }
+            const seed = node.parentElement;
+            if (!seed || seed.closest('#' + ID + ',script,style,noscript,[hidden],[inert],[aria-hidden="true"]')) continue;
+            if (!node.data.includes('@') && clean(node.data) !== USER) continue;
 
-        if (!seeds.length) return null;
-
-        const candidates = [];
-
-        for (const seed of seeds) {
-            let el = seed;
-            for (let depth = 0; el && el !== document.body && depth < 10; depth++, el = el.parentElement) {
-                if (!visible(el)) continue;
-                const text = read(el);
-                if (text.length > 500) break;
-
+            for (let row = seed; row && row !== document.body; row = row.parentElement) {
+                if (!visible(row)) continue;
+                let text = clean(row.innerText || '');
+                if (!text || text.length > 500) break;
+                const direct = row.matches(buttonSelector);
+                const buttons = [...row.querySelectorAll(buttonSelector)].filter(visible);
+                if (!direct && buttons.length > 1) break;
+                // innerText can join an inline handle to the adjacent button label.
+                if (buttons.length === 1 && !buttons[0].contains(seed)) {
+                    const range = document.createRange();
+                    range.selectNodeContents(row);
+                    range.setEndBefore(buttons[0]);
+                    const before = range.toString();
+                    range.selectNodeContents(row);
+                    range.setStartAfter(buttons[0]);
+                    text = clean(before + ' ' + range.toString());
+                }
                 const ids = handles(text);
-                if (!ids.length) continue;
-                if (!onlyTarget(text)) break;
-                if (!text.toLowerCase().includes(needle)) break;
-
-                const r = el.getBoundingClientRect();
-                const reasonableSize =
-                    r.width >= 110 && r.width <= 1200 &&
-                    r.height >= 40 && r.height <= 600;
-
-                if (!reasonableSize) continue;
-
-                const direct = el.matches(buttonSelector) && enabled(el);
-                const hasClickable = direct ||
-                    !!el.querySelector('button, [role="button"], a[href], svg') ||
-                    /→|›|»/.test(text);
-
-                candidates.push({
-                    el,
-                    r,
-                    area: r.width * r.height,
-                    hasClickable,
-                    direct,
-                    hasTrung: /\bTrung\b/i.test(text),
-                    textLen: text.length
-                });
+                // Do not let a name without @ match inside another user's card.
+                if (ids.some(id => id !== USER)) {
+                    if (direct || buttons.length) break;
+                    continue;
+                }
+                const explicit = ids.includes(USER);
+                const plain = !ids.length && clean(seed.innerText || '') === USER;
+                if (!explicit && !plain) continue;
+                const actionable = direct || buttons.length || row.onclick ||
+                    row.hasAttribute('tabindex') || getComputedStyle(row).cursor === 'pointer' &&
+                    getComputedStyle(row.parentElement).cursor !== 'pointer';
+                const arrow = /→|›|»/.test(text) || row.querySelector('svg');
+                if (!actionable && !(explicit && arrow)) continue;
+                if (plain && !(direct || buttons.length === 1)) continue;
+                if (!enabled(row) || !accountClickTarget(row)) break;
+                rows.add(row);
+                break;
             }
         }
-
-        if (!candidates.length) return null;
-
-        candidates.sort((a, b) => {
-            if (a.direct !== b.direct) return a.direct ? -1 : 1;
-            if (a.hasClickable !== b.hasClickable) return a.hasClickable ? -1 : 1;
-            if (a.hasTrung !== b.hasTrung) return a.hasTrung ? -1 : 1;
-            return a.area - b.area;
-        });
-
-        return candidates[0].el;
+        // Multiple matching rows are ambiguous. Leave selection to the user.
+        return rows.size === 1 ? rows.values().next().value : null;
     }
 
     function accountClickTarget(card) {
         if (!card) return null;
         const selectable = b => enabled(b) &&
+            handles(label(b)).every(id => id === USER) &&
             !/wrong account|search again|new search|log in|menu|notify|visit tikfames/i.test(label(b));
         if (card.matches(buttonSelector)) return selectable(card) ? card : null;
 
@@ -1383,7 +1372,7 @@
                 if (!deadline || Math.abs(target - deadline) > 800) setDeadline(target);
             }
             setStep(
-                done ? 'Chờ đồng hồ (sau khi gửi)' : 'Chờ đồng hồ (giới hạn 15p)',
+                done ? 'Chờ đồng hồ (sau khi gửi)' : 'Chờ đồng hồ (giới hạn theo trang)',
                 'Đang đồng bộ theo đồng hồ web...'
             );
             return showWait(now, true);

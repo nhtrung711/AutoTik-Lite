@@ -3,6 +3,8 @@ services:
     build: .
     restart: unless-stopped
     init: true
+    environment:
+      - AUTOTIK_REDIS_URL
     shm_size: 512mb
     stop_signal: SIGINT
     stop_grace_period: 40s

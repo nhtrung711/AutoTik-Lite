@@ -20,8 +20,10 @@ RUN useradd --create-home --uid 10001 runner && \
     mkdir -p /app/data && \
     chown runner /app/data
 
-COPY main.py config.json ./
+COPY main.py coordinator.py config.json ./
 COPY scripts ./scripts
+
+RUN chmod 755 scripts && chmod 644 main.py coordinator.py config.json scripts/*.js
 
 USER runner
 

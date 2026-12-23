@@ -11,6 +11,7 @@ import time
 from datetime import datetime
 from contextlib import contextmanager
 
+from coordinator import connect
 from playwright.async_api import async_playwright, Error as BrowserError
 
 ROOT = Path(__file__).resolve().parent
@@ -24,6 +25,8 @@ PAUSE = 5
 IDLE_LIMIT = 120
 HARD_LIMIT = 720
 READ_LIMIT = 15
+MAX_WAIT_SECONDS = 24 * 3600
+CHOOSE_LIMIT = 120
 FIELDS = ("step", "metric", "ok", "errors", "last", "alert", "info", "reloads")
 
 def log(*items):
@@ -200,15 +203,24 @@ def observe(item, entry, status, now, wall):
     progress = tuple(status.get(k) for k in ("step", "metric", "errors", "reloads", "ok"))
     if progress != item.get("progress"):
         item.update(progress=progress, changed=now)
+    # Count time spent choosing across reloads, without counting scan time.
+    if item.get("choosing"):
+        item["choose_time"] = item.get("choose_time", 0) + now - item["observed"]
+    item["observed"] = now
+    item["choosing"] = status["step"] == "Chọn tài khoản"
     entry.update({k: status.get(k) for k in FIELDS})
+    if status.get("paused"):
+        entry["paused"] = True
+    else:
+        entry.pop("paused", None)
     sec = status.get("seconds")
-    if sec is not None and 0 < sec <= 900:
+    if type(sec) is int and 0 < sec <= MAX_WAIT_SECONDS:
         if "wait" not in item:
             item["wait"] = now
         # Đồng hồ có thể biến mất khi trang chuyển cảnh hoặc tải lại.
         item["due"] = max(item.get("due", 0), wall + sec + 2)
     set_due(entry, item.get("due", 0))
-    key = (status["step"], status["ok"], status["errors"], status.get("reloads"), "wait" in item)
+    key = (status.get("paused"), status["step"], status["ok"], status["errors"], status.get("reloads"), "wait" in item)
     if key != item.get("logged") or now - item["last_log"] >= 15:
         item.update(logged=key, last_log=now)
         return True
@@ -238,12 +250,16 @@ async def watch(item, entry, save_state, show, test):
                 warning = status.get("warning") if status["alert"] else ""
                 log(job["key"], status["step"], status["metric"], "· Xác nhận",
                     status["ok"], status["alert"], (warning or "")[:140])
+            if item.get("protect") and item.get("due", 0) > item.get("protected", 0):
+                await item["protect"](item["due"] - time.time())
+                item["protected"] = item["due"]
             if status["paused"] and not show:
-                entry["paused"] = True
                 return "Đã dừng trong badge, mở chế độ xem để tiếp tục"
         if "wait" in item:
             if test or now - item["wait"] >= PAUSE:
                 return "Chờ lượt tiếp theo"
+        elif not show and item.get("choosing") and item.get("choose_time", 0) >= CHOOSE_LIMIT:
+            return "Chọn tài khoản quá lâu, nhường lượt"
         elif expired(item, now, test):
             if test:
                 raise AssertionError("Hết giờ kiểm tra " + job["key"])
@@ -252,9 +268,10 @@ async def watch(item, entry, save_state, show, test):
     return "Trang đã đóng"
 
 
-async def run_job(job, page, entry, folder, save_state, show, test):
+async def run_job(job, page, entry, folder, save_state, show, test, protect=None):
     start = time.monotonic()
     item = dict(page=page, job=job, start=start, changed=start, last_log=0)
+    item["protect"] = protect
     reason, delay = "Đã dừng", 0
     readable = True
     log(job["key"], "· Mở trang")
@@ -298,7 +315,27 @@ async def run_job(job, page, entry, folder, save_state, show, test):
                     pass
 
 
-async def run(pw, cfg, folder, show=False, test=False):
+class ScheduleError(Exception):
+    """Abort the whole browser when a shared deadline cannot be secured."""
+
+
+async def coordinated_job(schedule, lease, job, page, entry, folder, save_state, show):
+    # If the runner is cancelled, leave the reservation to expire on Redis.
+    async def protect(seconds):
+        try:
+            await schedule.protect(lease, max(15, seconds))
+        except Exception:
+            raise ScheduleError("Không thể gia hạn lịch chung") from None
+
+    await asyncio.wait_for(run_job(job, page, entry, folder, save_state, show, False, protect),
+                           HARD_LIMIT + 90)
+    try:
+        await schedule.cooldown(lease, max(15, entry["due"] - time.time()))
+    except Exception:
+        raise RuntimeError("Không lưu được lịch chung, dừng để tránh chạy trùng") from None
+
+
+async def run(pw, cfg, folder, show=False, test=False, schedule=None):
     queue = jobs(cfg, show)
     log("Website:", ", ".join(cfg["sites"]), "·", len(queue), "tác vụ")
     state_file = folder / "status.json"
@@ -307,7 +344,7 @@ async def run(pw, cfg, folder, show=False, test=False):
         entry = data.get(j["key"], {})
         if entry.get("target") != j["target"]:
             data[j["key"]] = {"target": j["target"], "due": 0, "step": "Đợi chạy"}
-        else:
+        elif show:
             entry.pop("paused", None)
 
     def save_state():
@@ -322,6 +359,19 @@ async def run(pw, cfg, folder, show=False, test=False):
                 (folder / "STOP").unlink()
                 break
             for job in eligible(queue, data, busy, cfg["max_pages"], time.time()):
+                lease = None
+                if schedule is not None and not test:
+                    try:
+                        wait, lease = await schedule.reserve(job, HARD_LIMIT + 300)
+                    except Exception:
+                        raise RuntimeError("Không lấy được khóa lịch chung, dừng để tránh chạy trùng") from None
+                    if wait:
+                        entry = data[job["key"]]
+                        entry["step"] = "Chờ lịch chung"
+                        set_due(entry, time.time() + wait)
+                        save_state()
+                        log(job["key"], entry["step"], wait, "giây")
+                        continue
                 if ctx is None:
                     ctx = await launch(pw, cfg, folder, show, test)
                 used = {page for page, task in busy.values()}
@@ -329,7 +379,11 @@ async def run(pw, cfg, folder, show=False, test=False):
                 if page is None:
                     page = await ctx.new_page()
                 page.set_default_timeout(12000)
-                task = asyncio.create_task(run_job(job, page, data[job["key"]], folder, save_state, show, test))
+                args = (job, page, data[job["key"]], folder, save_state, show)
+                if lease is not None:
+                    task = asyncio.create_task(coordinated_job(schedule, lease, *args))
+                else:
+                    task = asyncio.create_task(run_job(*args, test))
                 busy[job["host"]] = (page, task)
                 peak = max(peak, len(busy))
             if busy:
@@ -353,7 +407,9 @@ async def run(pw, cfg, folder, show=False, test=False):
                 return
             pending = [data[j["key"]]["due"] for j in queue if not data[j["key"]].get("paused")]
             if not pending:
-                break
+                # Stay stopped under Docker restart: unless-stopped.
+                await asyncio.sleep(2)
+                continue
             await asyncio.sleep(max(0, min(5, min(pending) - time.time())))
     finally:
         tasks = [task for _, task in busy.values()]
@@ -382,7 +438,9 @@ async def main():
         with single_runner(folder):
             (folder/"STOP").unlink(missing_ok=True)
             log("AutoTik Lite · tối đa",cfg["max_pages"],"trang · Ctrl+C để dừng")
-            await run(pw,cfg,folder,args.show)
+            async with connect(os.getenv("AUTOTIK_REDIS_URL")) as schedule:
+                log("Lịch chung Redis" if schedule else "Lịch cục bộ, không đồng bộ giữa các máy")
+                await run(pw, cfg, folder, args.show, schedule=schedule)
 
 if __name__=="__main__":
     if hasattr(sys.stdout,"reconfigure"):
@@ -391,7 +449,7 @@ if __name__=="__main__":
         asyncio.run(main())
     except KeyboardInterrupt:
         log("Đã dừng")
-    except (BrowserError,ValueError,OSError,RuntimeError,KeyError) as err:
+    except (BrowserError,ValueError,OSError,RuntimeError,KeyError,ScheduleError) as err:
         log("Không thể chạy:",err)
         sys.exit(1)
 
