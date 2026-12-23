@@ -56,6 +56,14 @@ def load_config():
         raise ValueError("max_pages là 1 hoặc 2. browser là chromium hoặc msedge.")
     if not cfg["services"] or not cfg["sites"] or not set(cfg["services"]) <= PATHS.keys() or not set(cfg["sites"]) <= set(SITES):
         raise ValueError("Kiểm tra services và sites trong config.json.")
+    # Mỗi tiến trình có thể chỉ chạy một trong các website đã bật.
+    site = os.getenv("AUTOTIK_SITE")
+    if site is not None:
+        site = site.strip().lower()
+        if site not in cfg["sites"]:
+            raise ValueError("AUTOTIK_SITE phải là một tên miền đã bật trong config.json: "
+                             + ", ".join(cfg["sites"]))
+        cfg["sites"] = [site]
     return cfg
 
 # Chèn bộ đọc trong phạm vi của userscript, không gửi dữ liệu tới máy chủ khác.
@@ -157,6 +165,7 @@ def check_location(page,job):
 
 def run(pw,cfg,folder,show=False,test=False):
     queue=jobs(cfg)
+    log("Website:", ", ".join(cfg["sites"]), "·", len(queue), "tác vụ")
     state_file=folder/"status.json"
     data=json.loads(state_file.read_text(encoding="utf8")) if state_file.exists() else {}
     for j in queue:
