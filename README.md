@@ -124,3 +124,14 @@ Trong ví dụ này, TikFollowers báo còn thời gian chờ. Chương trình h
 ---
 
 **nhtzxje** · [@nhtrung711](https://github.com/nhtrung711)
+
+## Chẩn đoán popup trên Docker Compose
+
+Khi gặp `Xác minh / Popup`, dòng `[POPUP]` cho biết chương trình có thấy hộp thoại hay chỉ phát hiện cụm chữ trên trang. Ví dụ, `Không thấy hộp thoại · Cụm chữ trên trang = security check` chưa đủ để kết luận trang chặn IP. Cách nhường lượt và thời gian chờ vẫn giữ nguyên.
+
+```bash
+sudo docker compose logs --since=30m | grep -F '[POPUP]'
+sudo docker compose exec -T autotikl sh -c 'cat /app/data/popups/*.json'
+```
+
+Lệnh thứ hai đọc bản ghi mới nhất của từng cặp website và tác vụ. Kiểm tra trường `time` vì bản ghi có thể từ lần chạy trước. Tệp chỉ xuất hiện sau khi phát hiện popup và ghi thành công. Trường `excerpt` chứa tối đa 180 ký tự từ hộp thoại và có thể trống khi có biểu mẫu, từ khóa nhạy cảm hoặc không thấy hộp thoại. Ứng dụng không chụp ảnh màn hình. Kiểm tra và che thông tin cá nhân trước khi chia sẻ tệp.

@@ -14,6 +14,15 @@ from test_runner import snapshot
 
 
 class Scheduling(unittest.IsolatedAsyncioTestCase):
+    def test_diagnostic_failure_does_not_block_runner(self):
+        job = main.jobs(main.load_config())[0]
+        with tempfile.TemporaryDirectory() as tmp, patch.object(main, "log") as log:
+            (Path(tmp) / "popups").touch()
+            main.report_popup(Path(tmp), job, dict(dialog=True, phrase="private", excerpt="secret"))
+            self.assertIn("Không lưu được", str(log.call_args_list))
+            self.assertNotIn("secret", str(log.call_args_list))
+            self.assertNotIn("private", str(log.call_args_list))
+
     def test_timer_limits_and_persistence(self):
         for seconds in (1, 899, 900, 901, 1200, 3600, 86400):
             with self.subTest(seconds=seconds):
@@ -170,6 +179,36 @@ class OfflineBrowser(unittest.IsolatedAsyncioTestCase):
                                 j, page, entry, Path(tmp), Mock(), False, True), 10)
                             self.assertIn("Xác minh / Popup, nhường lượt", entry["step"])
                             self.assertEqual(page.url, "about:blank")
+                            path = Path(tmp) / "popups" / (j["key"].replace("/", "-") + ".json")
+                            report = json.loads(path.read_text(encoding="utf8"))
+                            self.assertIn("trên trang = verify you are human", report["reason"])
+                            self.assertEqual(report["excerpt"], "")
+                    self.assertEqual(len(list((Path(tmp)/"popups").glob("*.json"))), len(jobs))
+                    for markup, expected, excerpt in [
+                        ('<div role="dialog">Cookie consent user@example.org https://example.org/a 123</div>',
+                         "cookie/đồng ý", "Cookie consent […] […] […]"),
+                        ('<div role="alertdialog">Security check</div>',
+                         "trong hộp thoại = security check", "Security check"),
+                        ('<dialog open>Sign in<form><input value="private"></form></dialog>',
+                         "Ẩn nội dung biểu mẫu", ""),
+                        ('<div aria-modal="true">Verification code secret</div>',
+                         "Có hộp thoại", ""),
+                        ('<p>Checking your browser</p><div role="dialog">Hello</div>',
+                         "trên trang = checking your browser", "Hello"),
+                    ]:
+                        html = markup
+                        with self.subTest(dialog=markup), patch.object(main, "log") as log:
+                            entry = {}
+                            await asyncio.wait_for(main.run_job(
+                                j, page, entry, Path(tmp), Mock(), False, True), 10)
+                            self.assertIn("nhường lượt", entry["step"])
+                            report = json.loads(path.read_text(encoding="utf8"))
+                            self.assertIn(expected, report["reason"])
+                            self.assertEqual(excerpt, report["excerpt"])
+                            self.assertNotIn("example.org", str(log.call_args_list))
+                            self.assertNotIn("private", str(log.call_args_list))
+                            self.assertNotIn("secret", str(log.call_args_list))
+                            self.assertNotIn("popup", json.loads((Path(tmp)/path.name).read_text(encoding="utf8")))
                     await asyncio.wait_for(page.close(), 10)
                     for j in [j for j in jobs if j["service"] == "follow"]:
                         page = await ctx.new_page()

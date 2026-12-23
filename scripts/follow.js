@@ -1328,9 +1328,11 @@
             return 1500;
         }
 
-        const dialog = [...document.querySelectorAll('dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"]')].some(visible);
-        if (dialog || /verify you are human|checking your browser|security check|xác minh bạn là người|xem thêm nội dung/i.test(text)) {
+        const modal = [...document.querySelectorAll('dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"]')].find(visible);
+        const human = /verify you are human|checking your browser|security check|xác minh bạn là người|xem thêm nội dung/i;
+        if (modal || human.test(text)) {
             loadingState = null;
+            if (typeof capturePopupInfo === 'function') capturePopupInfo(modal, human, text);
             setStep('Xác minh / Popup', 'Có hộp thoại hoặc yêu cầu xác minh · Chờ xử lý', 'warn');
             return 4000;
         }

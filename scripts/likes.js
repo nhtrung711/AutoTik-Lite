@@ -1399,6 +1399,7 @@
         const retryDialog=dialogs.length===1 && retryButton && (isServiceMessage.test(read(modal)) || temporaryBreak.test(read(modal)));
         if ((modal && !retryDialog) || human.test(text)) {
             loadingState = null;
+            if (typeof capturePopupInfo === 'function') capturePopupInfo(modal, human, text);
             setStep('Xác minh / Popup', 'Có hộp thoại hoặc yêu cầu xác minh · Chờ xử lý', 'warn');
             return 4000;
         }

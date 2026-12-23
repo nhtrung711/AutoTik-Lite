@@ -74,10 +74,34 @@ def load_config():
     return cfg
 
 # Chèn bộ đọc trong phạm vi của userscript, không gửi dữ liệu tới máy chủ khác.
-BRIDGE = """
+BRIDGE = r"""
     // Chỉ ngừng hoạt ảnh CSS lặp vô hạn ở chế độ nền. Giữ nguyên
     // chuyển cảnh hữu hạn, bộ đếm, hình ảnh và các điều khiển.
     let lastMotionStep;
+    let popupInfo = null;
+    // Capture at detection time, before a transient dialog disappears.
+    function capturePopupInfo(modal, pattern, text) {
+        popupInfo = null;
+        try {
+            const match = pattern.exec(text)?.[0]?.toLowerCase() || '';
+            const message = modal ? read(modal) : '';
+            const inside = pattern.exec(message)?.[0]?.toLowerCase();
+            const sensitive = modal?.querySelector('input,textarea,[contenteditable],form');
+            const excerpt = modal && !sensitive ? message.slice(0, 2048) : '';
+            popupInfo = {
+                dialog: !!modal,
+                hint: /cookies?|consent|đồng ý/i.test(message) ? 'consent' :
+                    /sign in|log in|đăng nhập/i.test(message) ? 'login' :
+                    /advertisement|watch an ad|quảng cáo/i.test(message) ? 'ad' : '',
+                phrase: inside || match,
+                location: inside ? 'dialog' : match ? 'page' : 'none',
+                form: !!sensitive,
+                excerpt: /password|passcode|token|secret|otp|mật khẩu|mã xác thực|verification code/i.test(excerpt)
+                    ? '' : excerpt.replace(/(?:https?:\/\/|www\.)\S+|\S*@\S+|\S*\d\S*|\S{24,}/gi, '[…]')
+                        .replace(/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, '').slice(0, 180)
+            };
+        } catch { /* Diagnostics must never block yielding the page. */ }
+    }
     Object.defineProperty(window,'__autotikLiteRead',{value: (saveNow) => {
         if(saveNow){accountTime();flush();}
         if (liteMode && !saveNow && lastMotionStep !== currentStep) {
@@ -89,6 +113,7 @@ BRIDGE = """
         }
         const wait = currentStatus.match(/^Chờ lượt tiếp theo · ([0-9]+):([0-9]{2})$/);
         return {step:stepNode.textContent,metric:metricNode.textContent,
+            popup: currentStep === 'Xác minh / Popup' ? popupInfo : null,
             info:currentStatus, alert:errorNode.textContent,
             seconds: wait && !idle() ? Number(wait[1])*60+Number(wait[2]) : null,
             paused: idle(),ok:report.total.ok,errors:report.total.errors,
@@ -233,6 +258,43 @@ def expired(item, now, test):
             or now - item["changed"] >= IDLE_LIMIT)
 
 
+def report_popup(folder, job, popup):
+    """Log only fixed labels and known phrases. Keep the excerpt in a bounded local file."""
+    if not isinstance(popup, dict):
+        log(job["key"], "[POPUP] Không có chi tiết")
+        return
+    phrase = popup.get("phrase")
+    if phrase not in ("verify you are human", "checking your browser", "security check",
+                      "xác minh bạn là người", "xem thêm nội dung", "complete the captcha",
+                      "confirm you are human"):
+        phrase = ""
+    dialog = bool(popup.get("dialog"))
+    where = "trong hộp thoại" if dialog and popup.get("location") == "dialog" else "trên trang"
+    reason = "Có hộp thoại" if dialog else "Không thấy hộp thoại"
+    if phrase:
+        reason += f" · Cụm chữ {where} = {phrase}"
+    if dialog:
+        for hint, name in (("consent", "cookie/đồng ý"), ("login", "đăng nhập"), ("ad", "quảng cáo")):
+            if popup.get("hint") == hint:
+                reason += f" · Có từ khóa {name}"
+    if popup.get("form"):
+        reason += " · Ẩn nội dung biểu mẫu"
+    log(job["key"], "[POPUP]", reason)
+    if folder is None:
+        return
+    try:
+        path = folder / "popups"
+        path.mkdir(mode=0o700, exist_ok=True)
+        excerpt = popup.get("excerpt")
+        save(path / (job["host"] + "-" + job["service"] + ".json"), {
+            "time": datetime.now().astimezone().isoformat(timespec="seconds"),
+            "task": job["key"], "reason": reason,
+            "excerpt": excerpt[:180] if dialog and not popup.get("form") and isinstance(excerpt, str) else "",
+        })
+    except OSError as exc:
+        log(job["key"], "[POPUP] Không lưu được chi tiết", type(exc).__name__)
+
+
 async def watch(item, entry, save_state, show, test):
     job, page = item["job"], item["page"]
     await page.goto(job["url"], wait_until="commit", timeout=25000)
@@ -245,6 +307,12 @@ async def watch(item, entry, save_state, show, test):
             status = None
         now = time.monotonic()
         if status:
+            if status["step"] == "Xác minh / Popup":
+                if not item.get("popup_logged"):
+                    report_popup(item.get("folder"), job, status.get("popup"))
+                    item["popup_logged"] = True
+            else:
+                item["popup_logged"] = False
             if observe(item, entry, status, now, time.time()):
                 save_state()
                 warning = status.get("warning") if status["alert"] else ""
@@ -273,7 +341,7 @@ async def watch(item, entry, save_state, show, test):
 
 async def run_job(job, page, entry, folder, save_state, show, test, protect=None):
     start = time.monotonic()
-    item = dict(page=page, job=job, start=start, changed=start, last_log=0)
+    item = dict(page=page, job=job, folder=folder, start=start, changed=start, last_log=0)
     item["protect"] = protect
     reason, delay = "Đã dừng", 0
     readable = True
@@ -294,6 +362,7 @@ async def run_job(job, page, entry, folder, save_state, show, test, protect=None
                 snap = await read(page, job, final=True)
                 if snap:
                     observe(item, entry, snap, time.monotonic(), time.time())
+                    snap.pop("popup", None)
                     save(folder / (job["host"] + "-" + job["service"] + ".json"), snap)
             except (BrowserError, asyncio.TimeoutError, RuntimeError):
                 readable = False
