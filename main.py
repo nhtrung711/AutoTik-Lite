@@ -1,5 +1,6 @@
 """AutoTik Lite. Python 3.10+, Playwright. Không cần tiện ích trình duyệt."""
 import argparse
+import asyncio
 import json
 import os
 from pathlib import Path
@@ -10,7 +11,7 @@ import time
 from datetime import datetime
 from contextlib import contextmanager
 
-from playwright.sync_api import sync_playwright, Error as BrowserError
+from playwright.async_api import async_playwright, Error as BrowserError
 
 ROOT = Path(__file__).resolve().parent
 SITES = ("tikfollowers.com", "tikfames.com")
@@ -20,7 +21,10 @@ PATHS = {
     "views": ("free-tiktok-video-views", "free-tiktok-video-views"),
 }
 PAUSE = 5
-LIMIT = 240
+IDLE_LIMIT = 120
+HARD_LIMIT = 720
+READ_LIMIT = 15
+FIELDS = ("step", "metric", "ok", "errors", "last", "alert", "info", "reloads")
 
 def log(*items):
     print(datetime.now().strftime("%H:%M:%S"), *items, flush=True)
@@ -75,7 +79,9 @@ BRIDGE = """
             info:currentStatus, alert:errorNode.textContent,
             seconds: wait && !idle() ? Number(wait[1])*60+Number(wait[2]) : null,
             paused: idle(),ok:report.total.ok,errors:report.total.errors,
-            last:report.total.last,history:saveNow?report.events.slice(-100):null};
+            last:report.total.last,reloads:report.total.reloads,
+            warning:logs.slice().reverse().find(x=>x.type==='warn'||x.type==='err')?.text,
+            history:saveNow?report.events.slice(-100):null};
     }});
 """
 def source(service, cfg):
@@ -91,7 +97,7 @@ def source(service, cfg):
         raise ValueError("Không tìm thấy cấu hình trong "+service)
     return src.replace(old,new).replace(marker,BRIDGE+marker)
 
-def jobs(cfg):
+def jobs(cfg, show=False):
     result=[]
     for service in PATHS:
         if service not in cfg["services"]:
@@ -108,10 +114,11 @@ def jobs(cfg):
                 if (location.origin !== %s || location.pathname.replace(/[/]$/, '') !== %s ||
                     document.readyState === 'loading' || !document.body) return null;
                 if (!window.__autotikLiteRead) {
+                    const __autoTikHeadless = %s;
                     %s
                 }
                 return window.__autotikLiteRead?.(false);
-            }""" % (json.dumps("https://"+host),json.dumps(path),js)
+            }""" % (json.dumps("https://"+host),json.dumps(path),json.dumps(not show),js)
             result.append(dict(key=host+"/"+service,host=host,service=service,target=target,url=url,run=run))
     return result
 
@@ -133,186 +140,241 @@ def eligible(queue, data, busy, maximum, now):
             chosen.append(job)
     return chosen
 
-def launch(pw, cfg, folder, show=False, test=False):
+async def launch(pw, cfg, folder, show=False, test=False):
     opts = {"headless": not show, "accept_downloads":False, "service_workers":"block",
             "viewport":{"width":1280,"height":800}, "locale":"en-US", "timezone_id":"Asia/Ho_Chi_Minh"}
     if cfg["browser"]=="msedge":
         opts["channel"]="msedge"
+    if not show:
+        opts.update(viewport={"width":1024,"height":640}, reduced_motion="reduce",
+                    args=["--num-raster-threads=1", "--js-flags=--optimize-for-size",
+                          "--disable-smooth-scrolling", "--mute-audio"])
     if test:
         opts["offline"]=True
-    ctx=pw.chromium.launch_persistent_context(str(folder/"browser"), **opts)
+    ctx=await pw.chromium.launch_persistent_context(str(folder/"browser"), **opts)
     if test:
         test_urls={j["url"] for j in jobs(cfg)}
-        def mock(route):
+        async def mock(route):
             req=route.request
             if req.resource_type=="document" and req.url in test_urls:
-                route.fulfill(status=200,content_type="text/html; charset=utf-8",body="<html><body><main>Give it a few minutes. Your next free turn in 12:54</main></body></html>")
+                await route.fulfill(status=200,content_type="text/html; charset=utf-8",body="<html><body><main>Give it a few minutes. Your next free turn in 12:54</main></body></html>")
             else:
-                route.abort()
-        ctx.route("**/*",mock)
+                await route.abort()
+        await ctx.route("**/*",mock)
     return ctx
 
-def read(page, job):
-    # Tránh truyền lại toàn bộ mã JS mỗi khi đọc tiến trình.
-    state = page.evaluate("() => window.__autotikLiteRead?.(false)")
-    if state is None:
-        state = page.evaluate(job["run"])
-    return state
-
-def check_location(page,job):
-    if page.url.rstrip("/").split("?")[0].split("#")[0].rstrip("/")!=job["url"]:
+def check_location(page, job):
+    if page.url.split("?")[0].split("#")[0].rstrip("/") != job["url"]:
         raise RuntimeError("Trang chuyển hướng ngoài địa chỉ đã chọn")
 
-def run(pw,cfg,folder,show=False,test=False):
-    queue=jobs(cfg)
-    log("Website:", ", ".join(cfg["sites"]), "·", len(queue), "tác vụ")
-    state_file=folder/"status.json"
-    data=json.loads(state_file.read_text(encoding="utf8")) if state_file.exists() else {}
-    for j in queue:
-        entry=data.get(j["key"],{})
-        if entry.get("target")!=j["target"]:
-            data[j["key"]]={"target":j["target"],"due":0,"step":"Đợi chạy"}
-        else:
-            entry.pop("paused",None)
-    busy={}
-    ctx=None
-    peak=0
-    def finish(host,reason,delay,paused=False):
-        item=busy.pop(host)
-        job,page=item["job"],item["page"]
-        entry=data[job["key"]]
+
+async def read(page, job, final=False):
+    check_location(page, job)
+    # set_default_timeout không giới hạn evaluate khi luồng JS bị treo.
+    expr = "() => window.__autotikLiteRead?.(" + ("true" if final else "false") + ")"
+    status = await asyncio.wait_for(page.evaluate(expr), 5 if final else READ_LIMIT)
+    if status is None and not final:
+        status = await asyncio.wait_for(page.evaluate(job["run"]), READ_LIMIT)
+    return status
+
+
+def set_due(entry, due):
+    entry["due"] = due
+    entry["next"] = datetime.fromtimestamp(due).isoformat(timespec="seconds") if due else None
+
+
+def observe(item, entry, status, now, wall):
+    """Lưu giờ hẹn ngay khi thấy đồng hồ. Chỉ script có thể xác nhận biên nhận."""
+    progress = tuple(status.get(k) for k in ("step", "metric", "errors", "reloads", "ok"))
+    if progress != item.get("progress"):
+        item.update(progress=progress, changed=now)
+    entry.update({k: status.get(k) for k in FIELDS})
+    sec = status.get("seconds")
+    if sec is not None and 0 < sec <= 900:
+        if "wait" not in item:
+            item["wait"] = now
+        # Đồng hồ có thể biến mất khi trang chuyển cảnh hoặc tải lại.
+        item["due"] = max(item.get("due", 0), wall + sec + 2)
+    set_due(entry, item.get("due", 0))
+    key = (status["step"], status["ok"], status["errors"], status.get("reloads"), "wait" in item)
+    if key != item.get("logged") or now - item["last_log"] >= 15:
+        item.update(logged=key, last_log=now)
+        return True
+    return False
+
+
+def expired(item, now, test):
+    # Cho script đủ thời gian xử lý 10 lỗi cùng bước và tải lại.
+    return (now - item["start"] >= (22 if test else HARD_LIMIT)
+            or now - item["changed"] >= IDLE_LIMIT)
+
+
+async def watch(item, entry, save_state, show, test):
+    job, page = item["job"], item["page"]
+    await page.goto(job["url"], wait_until="commit", timeout=25000)
+    while not page.is_closed():
         try:
-            if not page.is_closed():
-                snap=page.evaluate("() => window.__autotikLiteRead?.(true)")
-                if snap:
-                    entry["ok"]=snap["ok"]
-                    save(folder/(host+"-"+job["service"]+".json"),snap)
-        except BrowserError:
-            pass
-        entry.update(step=reason,due=time.time()+delay,paused=paused)
-        entry["next"]=datetime.fromtimestamp(entry["due"]).isoformat(timespec="seconds") if not paused else None
-        save(state_file,data)
-        log(job["key"],reason,("· "+str(delay)+"s" if not paused else ""))
-        if not page.is_closed():
+            status = await read(page, job)
+        except BrowserError as exc:
+            if not any(k in str(exc).lower() for k in ("context was destroyed", "navigat")):
+                raise
+            status = None
+        now = time.monotonic()
+        if status:
+            if observe(item, entry, status, now, time.time()):
+                save_state()
+                warning = status.get("warning") if status["alert"] else ""
+                log(job["key"], status["step"], status["metric"], "· Xác nhận",
+                    status["ok"], status["alert"], (warning or "")[:140])
+            if status["paused"] and not show:
+                entry["paused"] = True
+                return "Đã dừng trong badge, mở chế độ xem để tiếp tục"
+        if "wait" in item:
+            if test or now - item["wait"] >= PAUSE:
+                return "Chờ lượt tiếp theo"
+        elif expired(item, now, test):
+            if test:
+                raise AssertionError("Hết giờ kiểm tra " + job["key"])
+            return "Quá thời gian tại bước " + entry.get("step", "mở trang")
+        await asyncio.sleep(0.4 if test else 1.5)
+    return "Trang đã đóng"
+
+
+async def run_job(job, page, entry, folder, save_state, show, test):
+    start = time.monotonic()
+    item = dict(page=page, job=job, start=start, changed=start, last_log=0)
+    reason, delay = "Đã dừng", 0
+    readable = True
+    log(job["key"], "· Mở trang")
+    try:
+        reason = await watch(item, entry, save_state, show, test)
+        delay = 120
+    except (BrowserError, asyncio.TimeoutError, RuntimeError) as exc:
+        if test:
+            raise
+        readable = False
+        reason = ("Trang không phản hồi khi đọc trạng thái" if isinstance(exc, asyncio.TimeoutError)
+                  else "Lỗi trang " + str(exc).split("\n")[0][:140])
+        delay = 300 if isinstance(exc, RuntimeError) else 120
+    finally:
+        if readable and not page.is_closed():
             try:
-                page.goto("about:blank",wait_until="commit",timeout=5000)
-            except BrowserError:
-                page.close()
+                snap = await read(page, job, final=True)
+                if snap:
+                    observe(item, entry, snap, time.monotonic(), time.time())
+                    save(folder / (job["host"] + "-" + job["service"] + ".json"), snap)
+            except (BrowserError, asyncio.TimeoutError, RuntimeError):
+                readable = False
+        paused = entry.get("paused", False)
+        if "due" in item and not paused:
+            reason = "Chờ lượt tiếp theo"
+        entry.update(step=reason, paused=paused)
+        set_due(entry, item.get("due", time.time() + delay))
+        save_state()
+        remaining = max(0, round(entry["due"] - time.time()))
+        log(job["key"], reason, "" if paused else f"· {remaining}s", "· Xác nhận", entry.get("ok", "—"))
+        if not page.is_closed():
+            if readable:
+                try:
+                    await page.goto("about:blank", wait_until="commit", timeout=5000)
+                except BrowserError:
+                    readable = False
+            if not readable:
+                try:
+                    await asyncio.wait_for(page.close(), 5)
+                except (BrowserError, asyncio.TimeoutError):
+                    pass
+
+
+async def run(pw, cfg, folder, show=False, test=False):
+    queue = jobs(cfg, show)
+    log("Website:", ", ".join(cfg["sites"]), "·", len(queue), "tác vụ")
+    state_file = folder / "status.json"
+    data = json.loads(state_file.read_text(encoding="utf8")) if state_file.exists() else {}
+    for j in queue:
+        entry = data.get(j["key"], {})
+        if entry.get("target") != j["target"]:
+            data[j["key"]] = {"target": j["target"], "due": 0, "step": "Đợi chạy"}
+        else:
+            entry.pop("paused", None)
+
+    def save_state():
+        save(state_file, data)
+
+    busy = {}
+    ctx = None
+    peak = 0
     try:
         while True:
-            if (folder/"STOP").exists():
-                (folder/"STOP").unlink()
+            if (folder / "STOP").exists():
+                (folder / "STOP").unlink()
                 break
-            for job in eligible(queue,data,busy,cfg["max_pages"],time.time()):
+            for job in eligible(queue, data, busy, cfg["max_pages"], time.time()):
                 if ctx is None:
-                    ctx=launch(pw,cfg,folder,show,test)
-                page=next((p for p in ctx.pages if not any(p==v["page"] for v in busy.values())),None)
+                    ctx = await launch(pw, cfg, folder, show, test)
+                used = {page for page, task in busy.values()}
+                page = next((p for p in ctx.pages if p not in used and p.url == "about:blank"), None)
                 if page is None:
-                    page=ctx.new_page()
+                    page = await ctx.new_page()
                 page.set_default_timeout(12000)
-                host=job["host"]
-                busy[host]={"job":job,"page":page,"since":time.monotonic(),"wait":None,"last":"","last_log":0}
-                peak=max(peak,len(busy))
-                log(job["key"],"· Mở trang")
-                try:
-                    page.goto(job["url"],wait_until="commit",timeout=25000)
-                except BrowserError:
-                    if test: raise
-                    finish(host,"Không tải được trang",120)
-            for host,item in list(busy.items()):
-                job,page=item["job"],item["page"]
-                now=time.monotonic()
-                if page.is_closed() or now-item["since"]> (22 if test else LIMIT):
-                    if test: raise AssertionError("Hết giờ kiểm tra "+job["key"])
-                    finish(host,"Trang đóng hoặc quá thời gian xử lý",120)
-                    continue
-                try:
-                    check_location(page,job)
-                    status=read(page,job)
-                except BrowserError as exc:
-                    if "context was destroyed" in str(exc).lower() or "navigat" in str(exc).lower():
-                        continue
-                    if test: raise
-                    finish(host,"Lỗi trang "+str(exc).splitlines()[0][:140],120)
-                    continue
-                except RuntimeError as exc:
-                    if test: raise
-                    finish(host,str(exc),300)
-                    continue
-                if not status:
-                    continue
-                entry=data[job["key"]]
-                if item["last"]!=status["step"] or now-item["last_log"]>=15:
-                    entry.update({k:status[k] for k in ("step","metric","ok","errors","last","alert","info")})
-                    entry.update(next=None,due=0)
-                    save(state_file,data)
-                    item.update(last=status["step"],last_log=now)
-                    log(job["key"],status["step"],status["metric"],"· Xác nhận",status["ok"],status["alert"])
-                if status["paused"] and not show:
-                    finish(host,"Đã dừng trong badge, mở chế độ xem để tiếp tục",0,True)
-                    continue
-                sec=status["seconds"]
-                if sec is not None and 0<sec<=900:
-                    if item["wait"] is None:
-                        item["wait"]=now
-                    if now-item["wait"]>=(0 if test else PAUSE):
-                        finish(host,"Chờ lượt tiếp theo",sec+2)
-                else:
-                    item["wait"]=None
-            if not busy:
-                # Dùng lại trình duyệt ngay nếu còn việc đến hạn, không khởi động lại giữa các nhóm.
-                if eligible(queue,data,busy,cfg["max_pages"],time.time()):
-                    continue
-                if ctx:
-                    ctx.close()
-                    ctx=None
-                if test and all(data[j["key"]]["due"]>time.time() for j in queue):
-                    assert peak<=cfg["max_pages"]
-                    assert all(data[j["key"]]["ok"]==0 for j in queue)
-                    restored=json.loads(state_file.read_text(encoding="utf8"))
-                    assert not eligible(queue,restored,{},cfg["max_pages"],time.time())
-                    assert len(eligible(queue,restored,{},1,time.time()+800))==1
-                    log("PASS",len(queue),"trang mô phỏng · tối đa",peak,"trang · không gửi yêu cầu thật")
-                    return
-                if all(data[j["key"]].get("paused") for j in queue):
-                    break
+                task = asyncio.create_task(run_job(job, page, data[job["key"]], folder, save_state, show, test))
+                busy[job["host"]] = (page, task)
+                peak = max(peak, len(busy))
             if busy:
-                time.sleep(.4 if test else 1)
-            else:
-                due=min(data[j["key"]]["due"] for j in queue if not data[j["key"]].get("paused"))
-                time.sleep(max(0,min(5,due-time.time())))
+                await asyncio.wait([task for _, task in busy.values()], timeout=1,
+                                   return_when=asyncio.FIRST_COMPLETED)
+                for host, (_, task) in list(busy.items()):
+                    if task.done():
+                        del busy[host]
+                        await task
+                continue
+            if ctx:
+                await asyncio.wait_for(ctx.close(), 15)
+                ctx = None
+            if test:
+                assert peak <= cfg["max_pages"]
+                assert all(data[j["key"]]["ok"] == 0 for j in queue)
+                restored = json.loads(state_file.read_text(encoding="utf8"))
+                assert not eligible(queue, restored, {}, cfg["max_pages"], time.time())
+                assert len(eligible(queue, restored, {}, 1, time.time() + 800)) == 1
+                log("PASS", len(queue), "trang mô phỏng · tối đa", peak, "trang · không gửi yêu cầu thật")
+                return
+            pending = [data[j["key"]]["due"] for j in queue if not data[j["key"]].get("paused")]
+            if not pending:
+                break
+            await asyncio.sleep(max(0, min(5, min(pending) - time.time())))
     finally:
+        tasks = [task for _, task in busy.values()]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
         if ctx:
-            for item in busy.values():
-                try:
-                    item["page"].evaluate("() => window.__autotikLiteRead?.(true)")
-                except BrowserError:
-                    pass
-            ctx.close()
+            await asyncio.wait_for(ctx.close(), 15)
 
-def main():
+
+async def main():
     parser=argparse.ArgumentParser()
     parser.add_argument("--test",action="store_true",help="Kiểm tra bằng trang giả lập ngoại tuyến")
     parser.add_argument("--show",action="store_true",help="Hiện trình duyệt khi đến lịch chạy")
     args=parser.parse_args()
     cfg=load_config()
-    with sync_playwright() as pw:
+    async with async_playwright() as pw:
         if args.test:
             with tempfile.TemporaryDirectory() as folder:
-                run(pw,cfg,Path(folder),test=True)
+                await run(pw,cfg,Path(folder),test=True)
             return
         folder=ROOT/"data"
         folder.mkdir(exist_ok=True)
         with single_runner(folder):
             (folder/"STOP").unlink(missing_ok=True)
             log("AutoTik Lite · tối đa",cfg["max_pages"],"trang · Ctrl+C để dừng")
-            run(pw,cfg,folder,args.show)
+            await run(pw,cfg,folder,args.show)
 
 if __name__=="__main__":
     if hasattr(sys.stdout,"reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8",errors="replace")
     try:
-        main()
+        asyncio.run(main())
     except KeyboardInterrupt:
         log("Đã dừng")
     except (BrowserError,ValueError,OSError,RuntimeError,KeyError) as err:

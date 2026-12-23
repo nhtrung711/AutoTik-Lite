@@ -15,6 +15,7 @@
 
 (() => {
     'use strict';
+    const liteMode = typeof __autoTikHeadless !== 'undefined' && __autoTikHeadless;
 
     // ================= CẤU HÌNH =================
     const DEFAULT_USER = 'nhtzxje.711';
@@ -377,7 +378,7 @@
     badge.style.cssText = 'all:initial;position:fixed;top:10px;right:10px;z-index:2147483647;' +
         'width:min(354px,calc(100vw - 20px));pointer-events:none!important;user-select:none;';
     const root = badge.attachShadow({mode:'closed'});
-    document.documentElement.appendChild(badge);
+    if (!liteMode) document.documentElement.appendChild(badge);
 
     function badgeNode(parent, tag, cls, value) {
         const el = document.createElement(tag);
@@ -775,16 +776,23 @@
 
 
     function renderBadge() {
-        if (!badge.isConnected) document.documentElement.appendChild(badge);
-        drawStats();
-        putText(clockNode, fmtClock(elapsedSec()));
+        // Chế độ --show vẫn vẽ bảng điều khiển đầy đủ.
+        if (!liteMode) {
+            if (!badge.isConnected) document.documentElement.appendChild(badge);
+            drawStats();
+            putText(clockNode, fmtClock(elapsedSec()));
+        }
         const pct = !idle() && currentStatus.match(/(?:^|· )(\d{1,3}%)(?:\s|$)/);
         const wait = !idle() && currentStatus.match(/^Chờ lượt tiếp theo · (\d+:\d{2})$/);
         const error = errTagText().replace(/^\s*·\s*/, '');
-        const phases = showBadgeStages(pct?.[1]);
+        const phases = liteMode ? null : showBadgeStages(pct?.[1]);
         const title = phases?.labels === sendLabels ? 'Đang gửi follower' : currentStep;
         putText(stepNode, editing ? 'Đang sửa tài khoản' : stopped ? 'Đã tạm dừng' : wait ? 'Chờ lượt tiếp theo' : title);
         putText(metricNode, pct?.[1] || wait?.[1] || '');
+        if (liteMode) {
+            putText(errorNode, error);
+            return;
+        }
         metricNode.hidden = !metricNode.textContent;
         let detail = currentStatus;
         if (pct) {
@@ -1139,7 +1147,8 @@
 
                 if (!reasonableSize) continue;
 
-                const hasClickable =
+                const direct = el.matches(buttonSelector) && enabled(el);
+                const hasClickable = direct ||
                     !!el.querySelector('button, [role="button"], a[href], svg') ||
                     /→|›|»/.test(text);
 
@@ -1148,6 +1157,7 @@
                     r,
                     area: r.width * r.height,
                     hasClickable,
+                    direct,
                     hasTrung: /\bTrung\b/i.test(text),
                     textLen: text.length
                 });
@@ -1157,6 +1167,7 @@
         if (!candidates.length) return null;
 
         candidates.sort((a, b) => {
+            if (a.direct !== b.direct) return a.direct ? -1 : 1;
             if (a.hasClickable !== b.hasClickable) return a.hasClickable ? -1 : 1;
             if (a.hasTrung !== b.hasTrung) return a.hasTrung ? -1 : 1;
             return a.area - b.area;
@@ -1167,19 +1178,16 @@
 
     function accountClickTarget(card) {
         if (!card) return null;
-        if (card.matches(buttonSelector)) return card;
+        const selectable = b => enabled(b) &&
+            !/wrong account|search again|new search|log in|menu|notify|visit tikfames/i.test(label(b));
+        if (card.matches(buttonSelector)) return selectable(card) ? card : null;
 
         const cr = card.getBoundingClientRect();
         const buttons = [...card.querySelectorAll(buttonSelector)].filter(visible);
 
         if (buttons.length) {
-            const good = buttons.filter(b => {
-                const t = label(b);
-                if (/wrong account|search again|new search|log in|menu|notify|visit tikfames/i.test(t)) return false;
-                return true;
-            });
-
-            const pool = good.length ? good : buttons;
+            const pool = buttons.filter(selectable);
+            if (!pool.length) return null;
             pool.sort((a, b) => {
                 const ra = a.getBoundingClientRect();
                 const rb = b.getBoundingClientRect();
@@ -1201,16 +1209,15 @@
 
         if (arrow) {
             const btn = arrow.closest('button, [role="button"], a');
-            if (btn && visible(btn)) return btn;
-            return arrow;
+            if (btn) return selectable(btn) ? btn : null;
+            return typeof arrow.click === 'function' && enabled(arrow) ? arrow : card;
         }
 
         return card;
     }
 
-    function clickAccount(card) {
-        const target = accountClickTarget(card);
-        if (!target) return false;
+    function clickAccount(target) {
+        if (!target || !enabled(target)) return false;
         try { target.scrollIntoView({ block: 'center', inline: 'center' }); } catch {}
         try { target.click(); return true; } catch { return false; }
     }
@@ -1506,8 +1513,8 @@
 
         const chooseScreen = /choose your account|pick the right account/i.test(text);
         const hasConfirmButton = [...document.querySelectorAll(buttonSelector)]
-            .some(b => visible(b) && confirmLabel.test(label(b)));
-        const previewReal = !inputProbe && !chooseScreen && hasConfirmButton &&
+            .some(b => confirmLabel.test(label(b)) && visible(b));
+        const previewReal = !liveForm && !chooseScreen && hasConfirmButton &&
             /wrong account\??\s*try another|send my followers|get followers now/i.test(text);
 
         // TikFames liệt kê "Setting the stage" ngay từ đầu màn tìm tài khoản.
@@ -1567,7 +1574,7 @@
             }
 
             const target = accountClickTarget(card);
-            if (!target) {
+            if (!clickAccount(target)) {
                 if (now - chooseEnterAt > 3000 && now - lastChooseBumpAt > 4000) {
                     lastChooseBumpAt = now;
                     if (bumpStepError('choose', 'Không có nút bấm trong card tài khoản')) return 10000;
@@ -1580,7 +1587,6 @@
             chosenAt = now;
             lastAction = now;
             setStep('Chọn tài khoản', `Đã bấm chọn @${USER}`, 'ok');
-            clickAccount(card);
             return 1500;
         } else {
             chooseEnterAt = 0;
@@ -1852,7 +1858,7 @@
         });
     }
 
-    const observer = new MutationObserver(() => schedule(document.hidden ? 900 : 250));
+    const observer = new MutationObserver(() => schedule(liteMode || document.hidden ? 900 : 250));
 
     setInterval(() => {
         if (!active) return;

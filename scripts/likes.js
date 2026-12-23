@@ -15,6 +15,7 @@
 
 (() => {
     'use strict';
+    const liteMode = typeof __autoTikHeadless !== 'undefined' && __autoTikHeadless;
 
     // ================= CẤU HÌNH =================
     const DEFAULT_VIDEO = 'https://www.tiktok.com/@nhtzxje.711/video/7692680442809486613';
@@ -461,7 +462,7 @@
     badge.style.cssText = 'all:initial;position:fixed;top:10px;right:10px;z-index:2147483647;' +
         'width:min(354px,calc(100vw - 20px));pointer-events:none!important;user-select:none;';
     const root = badge.attachShadow({mode:'closed'});
-    document.documentElement.appendChild(badge);
+    if (!liteMode) document.documentElement.appendChild(badge);
 
     function badgeNode(parent, tag, cls, value) {
         const el = document.createElement(tag);
@@ -962,16 +963,23 @@
 
 
     function renderBadge() {
-        if (!badge.isConnected) document.documentElement.appendChild(badge);
-        drawStats();
-        putText(clockNode, fmtClock(elapsedSec()));
+        // Chế độ --show vẫn vẽ bảng điều khiển đầy đủ.
+        if (!liteMode) {
+            if (!badge.isConnected) document.documentElement.appendChild(badge);
+            drawStats();
+            putText(clockNode, fmtClock(elapsedSec()));
+        }
         const pct = !idle() && currentStatus.match(/(?:^|· )(\d{1,3}%)(?:\s|$)/);
         const wait = !idle() && currentStatus.match(/^Chờ lượt tiếp theo · (\d+:\d{2})$/);
         const error = errTagText().replace(/^\s*·\s*/, '');
-        const phases = showBadgeStages();
+        const phases = liteMode ? null : showBadgeStages();
         const title = currentStep==='Đang gửi tim' && pct?.[1]==='100%' ? 'Chờ web xác nhận' : currentStep;
         putText(stepNode, editing ? 'Đang sửa video' : stopped ? 'Đã tạm dừng' : wait ? 'Chờ lượt tiếp theo' : title);
         putText(metricNode, pct?.[1] || wait?.[1] || '');
+        if (liteMode) {
+            putText(errorNode, error);
+            return;
+        }
         metricNode.hidden = !metricNode.textContent;
         let detail = currentStatus;
         if (pct) {
@@ -1226,7 +1234,10 @@
     // Nếu trang chỉ hiện tên chủ video, cần có lần tra cứu chính link này trong tab.
     let submitted=false;
     function linkedVideos(scope,text) {
+        // querySelectorAll chỉ tìm con, trong khi ID có thể ở chính khung xác nhận.
+        const ownId = scope.getAttribute?.('data-video-id') || scope.getAttribute?.('data-aweme-id');
         const ids=[...text.matchAll(/\/video\/(\d{15,22})\b/g)].map(m=>m[1]);
+        if (ownId) ids.push(ownId);
         for(const el of scope.querySelectorAll('a[href*="/video/"],[data-video-id],[data-aweme-id]')){
             if(!visible(el))continue;
             const id=el.getAttribute('data-video-id') || el.getAttribute('data-aweme-id') ||
@@ -1242,7 +1253,7 @@
     }
     function confirmButton(){
         const buttons=[...document.querySelectorAll(buttonSelector)]
-            .filter(b=>enabled(b) && !b.matches('a[href]') && confirmLabel.test(label(b)));
+            .filter(b=>!b.matches('a[href]') && confirmLabel.test(label(b)) && enabled(b));
         if(buttons.length!==1)return null;
         const b=buttons[0];
         for(let box=b.parentElement;box;box=box.parentElement){
@@ -1269,7 +1280,7 @@
     const retryLabel=/^(?:(?:please\s+)?(?:try again|retry|try once more|run again|restart|thử lại|chạy lại)(?:\s+now)?|try sending again|send again)[\s.!→›»↻⟳]*$/i;
     function findRetryButton(scope=document) {
         const matches=[...scope.querySelectorAll(buttonSelector)].filter(b=>
-            !b.matches('a[href]') && visible(b) && retryLabel.test(label(b)));
+            !b.matches('a[href]') && retryLabel.test(label(b)) && visible(b));
         return matches.length===1 ? matches[0] : null;
     }
     function markAttempt(now,kind='lookup') {
@@ -1508,8 +1519,8 @@
 
         // Màn kết quả đôi khi vẫn giữ nút hoặc thanh 100% phía dưới.
         const finished = (done || limitText) && !liveForm;
-        const preview = !finished && !inputProbe && [...document.querySelectorAll(buttonSelector)]
-            .some(b=>visible(b) && !b.matches('a[href]') && confirmLabel.test(label(b)));
+        const preview = !finished && !liveForm && [...document.querySelectorAll(buttonSelector)]
+            .some(b=>!b.matches('a[href]') && confirmLabel.test(label(b)) && visible(b));
         const scanHeading = /(?:tracking down|spotting|looking up|finding|scanning)\s+(?:(?:your|this|the) )?(?:@|video|clip|https:)/i.exec(text);
         const sendHeading = /your likes are flying|sending likes (?:to|for)|getting (?:the )?likes ready|launching your likes|preparing (?:the )?likes/i.exec(text);
         const scanText = !!scanHeading || lookupHints.some(re=>re.test(text));
@@ -1771,7 +1782,7 @@
         });
     }
 
-    const observer = new MutationObserver(() => schedule(document.hidden ? 900 : 250));
+    const observer = new MutationObserver(() => schedule(liteMode || document.hidden ? 900 : 250));
 
     setInterval(() => {
         if (!active) return;
