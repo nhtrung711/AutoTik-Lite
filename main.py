@@ -8,9 +8,10 @@ import re
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.request
 from datetime import datetime
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 
 from coordinator import connect
 from playwright.async_api import async_playwright, Error as BrowserError
@@ -29,40 +30,218 @@ READ_LIMIT = 15
 MAX_WAIT_SECONDS = 24 * 3600
 CHOOSE_LIMIT = 120
 FIELDS = ("step", "metric", "ok", "errors", "last", "alert", "info", "reloads")
+TG_ACTIVE_INTERVAL = 5.0
+TG_IDLE_INTERVAL = 30.0
+TG_MIN_GAP = 2.0
+_tg_blocked_until = 0.0
 
 def log(*items):
     print(datetime.now().strftime("%H:%M:%S"), *items, flush=True)
 
-def _tg_prefix():
-    name = (os.getenv("SERVICE_NAME") or os.getenv("AUTOTIK_SITE") or "AutoTik").strip()
-    return f"[{name}]"
+def _tg_service_name():
+    return (os.getenv("SERVICE_NAME") or os.getenv("AUTOTIK_SITE") or "AutoTik").strip()
 
-def send_telegram_sync(message):
+def _tg_call_sync(method, payload):
+    global _tg_blocked_until
     token = (os.getenv("TG_BOT_TOKEN") or "").strip()
     chat_id = (os.getenv("TG_CHAT_ID") or "").strip()
-    if not token or not chat_id:
-        return
-    url = f"https://api.telegram.org/bot{token}/sendMessage"
-    payload = json.dumps({
-        "chat_id": chat_id,
-        "text": f"{_tg_prefix()} {message}",
-    }).encode("utf-8")
+    if not token or not chat_id or time.monotonic() < _tg_blocked_until:
+        return "skip", None
+    body = dict(payload, chat_id=chat_id)
+    url = f"https://api.telegram.org/bot{token}/{method}"
     req = urllib.request.Request(
         url,
-        data=payload,
+        data=json.dumps(body).encode("utf-8"),
         headers={"Content-Type": "application/json"},
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=8) as resp:
-            resp.read()
+        with urllib.request.urlopen(req, timeout=6) as resp:
+            return "ok", json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        err_body = ""
+        try:
+            err_body = exc.read().decode("utf-8", errors="ignore")
+        except Exception:
+            pass
+        low = err_body.lower()
+        if exc.code == 429:
+            try:
+                retry = json.loads(err_body).get("parameters", {}).get("retry_after", 5)
+            except Exception:
+                retry = 5
+            _tg_blocked_until = time.monotonic() + max(1, int(retry)) + 1
+            return "retry", None
+        if exc.code == 400 and "message is not modified" in low:
+            return "unchanged", None
+        if exc.code == 400 and any(k in low for k in (
+            "message to edit not found", "message_id_invalid", "message can't be edited"
+        )):
+            return "missing", None
+        log("[TG] Lỗi HTTP", exc.code, err_body[:100])
+        return "error", None
     except Exception as exc:
         log("[TG] Không gửi được:", type(exc).__name__, str(exc)[:100])
+        return "error", None
 
-async def send_telegram(message):
-    if not os.getenv("TG_BOT_TOKEN") or not os.getenv("TG_CHAT_ID"):
-        return
-    await asyncio.to_thread(send_telegram_sync, message)
+def send_telegram_sync(message, silent=False):
+    status, res = _tg_call_sync("sendMessage", {
+        "text": f"[{_tg_service_name()}] {message}",
+        "disable_notification": silent,
+    })
+    if status == "ok":
+        return (res or {}).get("result", {}).get("message_id")
+    return None
+
+def _progress_bar(metric):
+    text = (metric or "").strip()
+    match = re.search(r"(\d{1,3})%", text)
+    if match:
+        pct = max(0, min(100, int(match.group(1))))
+        filled = round(pct / 10)
+        return f"[{'█' * filled}{'░' * (10 - filled)}] {pct}%"
+    return text
+
+class TelegramDashboard:
+    """Giữ duy nhất 1 tin nhắn bảng điều khiển và cập nhật tại chỗ."""
+
+    def __init__(self, folder, sites, queue, data):
+        self.state_path = folder / "tg_dashboard.json"
+        self.sites = list(sites)
+        self.queue = queue
+        self.data = data
+        self.active = set()
+        self.chat_id = (os.getenv("TG_CHAT_ID") or "").strip()
+        self.msg_id = self._load_msg_id()
+        self.last_text = None
+        self.last_attempt = 0.0
+        self.wake = asyncio.Event()
+
+    def _load_msg_id(self):
+        try:
+            if self.state_path.exists():
+                saved = json.loads(self.state_path.read_text(encoding="utf-8"))
+                if saved.get("chat_id") == self.chat_id and isinstance(saved.get("message_id"), int):
+                    return saved["message_id"]
+        except Exception:
+            pass
+        return None
+
+    def _save_msg_id(self):
+        try:
+            save(self.state_path, {"chat_id": self.chat_id, "message_id": self.msg_id})
+        except OSError:
+            pass
+
+    def start_job(self, key, entry):
+        entry["step"] = "Mở trang"
+        entry["metric"] = ""
+        entry["alert"] = ""
+        self.active.add(key)
+        self.wake.set()
+
+    def finish_job(self, key):
+        self.active.discard(key)
+        self.wake.set()
+
+    def ping(self):
+        self.wake.set()
+
+    def render(self, stopped=False):
+        name = _tg_service_name()
+        sites_str = ", ".join(self.sites)
+        title = f"📊 [{name}]" if name == sites_str else f"📊 [{name}] · {sites_str}"
+        total_ok = sum(
+            self.data.get(j["key"], {}).get("ok", 0)
+            for j in self.queue
+            if isinstance(self.data.get(j["key"], {}).get("ok"), int)
+        )
+        if stopped:
+            summary = f"🔴 Đã dừng · Tổng OK: {total_ok}"
+        elif self.active:
+            summary = f"🟢 Đang chạy ({len(self.active)}/{len(self.queue)}) · Tổng OK: {total_ok}"
+        else:
+            summary = f"💤 Đang chờ lịch · Tổng OK: {total_ok}"
+
+        lines = [title, summary, ""]
+        now_wall = time.time()
+        single_site = len(self.sites) == 1
+        for job in self.queue:
+            key = job["key"]
+            label = job["service"] if single_site else key
+            entry = self.data.get(key, {})
+            ok = entry.get("ok") if isinstance(entry.get("ok"), int) else 0
+            errors = entry.get("errors") if isinstance(entry.get("errors"), int) else 0
+            step = (entry.get("step") or "Đợi chạy").strip()
+            paused = bool(entry.get("paused"))
+
+            if key in self.active:
+                bar = _progress_bar(entry.get("metric"))
+                lines.append(f"⏳ {label} · {step}")
+                detail = f"{bar} · OK: {ok} · Lỗi: {errors}" if bar else f"OK: {ok} · Lỗi: {errors}"
+                lines.append(f"   {detail}")
+                if entry.get("alert"):
+                    lines.append(f"   ⚠️ {str(entry['alert'])[:80]}")
+            elif paused:
+                lines.append(f"⏸ {label} · Đã tạm dừng")
+                lines.append(f"   OK: {ok} · Lỗi: {errors}")
+            else:
+                due = entry.get("due") or 0
+                rem = max(0, round(due - now_wall))
+                wait_str = f"{rem // 60}p{rem % 60:02d}s" if rem > 0 else "Sắp chạy"
+                normal_steps = ("Đợi chạy", "Chờ lượt tiếp theo", "Chờ lịch chung")
+                icon = "🕒" if step in normal_steps else "⚠️"
+                lines.append(f"{icon} {label} · {step[:45]} ({wait_str})")
+                lines.append(f"   OK: {ok} · Lỗi: {errors}")
+
+        lines.append("")
+        lines.append(f"Cập nhật: {datetime.now().strftime('%H:%M:%S')}")
+        return "\n".join(lines)
+
+    async def push(self, stopped=False):
+        if not os.getenv("TG_BOT_TOKEN") or not self.chat_id:
+            return
+        self.wake.clear()
+        text = self.render(stopped=stopped)
+        if text == self.last_text:
+            self.last_attempt = time.monotonic()
+            return
+        self.last_attempt = time.monotonic()
+        if self.msg_id is not None:
+            status, _ = await asyncio.to_thread(_tg_call_sync, "editMessageText", {
+                "message_id": self.msg_id,
+                "text": text,
+            })
+            if status in ("ok", "unchanged"):
+                self.last_text = text
+                return
+            if status != "missing":
+                return
+            self.msg_id = None
+        status, res = await asyncio.to_thread(_tg_call_sync, "sendMessage", {
+            "text": text,
+            "disable_notification": True,
+        })
+        if status == "ok":
+            mid = (res or {}).get("result", {}).get("message_id")
+            if isinstance(mid, int):
+                self.msg_id = mid
+                self._save_msg_id()
+            self.last_text = text
+
+    async def loop(self):
+        await self.push()
+        while True:
+            interval = TG_ACTIVE_INTERVAL if self.active else TG_IDLE_INTERVAL
+            wait_for = max(0.5, interval - (time.monotonic() - self.last_attempt))
+            try:
+                await asyncio.wait_for(self.wake.wait(), timeout=wait_for)
+                gap = TG_MIN_GAP - (time.monotonic() - self.last_attempt)
+                if gap > 0:
+                    await asyncio.sleep(gap)
+            except asyncio.TimeoutError:
+                pass
+            await self.push()
 
 def save(path, data):
     tmp = path.with_suffix(".tmp")
@@ -329,6 +508,7 @@ def report_popup(folder, job, popup):
 
 async def watch(item, entry, save_state, show, test):
     job, page = item["job"], item["page"]
+    dashboard = item.get("dashboard")
     await page.goto(job["url"], wait_until="commit", timeout=25000)
     while not page.is_closed():
         try:
@@ -355,6 +535,8 @@ async def watch(item, entry, save_state, show, test):
                 warning = status.get("warning") if status["alert"] else ""
                 log(job["key"], status["step"], status["metric"], "· Xác nhận",
                     status["ok"], status["alert"], (warning or "")[:140])
+                if dashboard:
+                    dashboard.ping()
             if item.get("protect") and item.get("due", 0) > item.get("protected", 0):
                 await item["protect"](item["due"] - time.time())
                 item["protected"] = item["due"]
@@ -376,21 +558,19 @@ async def watch(item, entry, save_state, show, test):
     return "Trang đã đóng"
 
 
-async def run_job(job, page, entry, folder, save_state, show, test, protect=None):
+async def run_job(job, page, entry, folder, save_state, show, test, protect=None, dashboard=None):
     start = time.monotonic()
-    prev_ok = entry.get("ok") if isinstance(entry.get("ok"), int) else 0
     item = dict(page=page, job=job, folder=folder, start=start, changed=start, last_log=0)
     item["protect"] = protect
+    item["dashboard"] = dashboard
     reason, delay = "Đã dừng", 0
     readable = True
-    cancelled = False
     log(job["key"], "· Mở trang")
+    if dashboard:
+        dashboard.start_job(job["key"], entry)
     try:
         reason = await watch(item, entry, save_state, show, test)
         delay = 120
-    except asyncio.CancelledError:
-        cancelled = True
-        raise
     except (BrowserError, asyncio.TimeoutError, RuntimeError) as exc:
         if test:
             raise
@@ -416,6 +596,8 @@ async def run_job(job, page, entry, folder, save_state, show, test, protect=None
         save_state()
         remaining = max(0, round(entry["due"] - time.time()))
         log(job["key"], reason, "" if paused else f"· {remaining}s", "· Xác nhận", entry.get("ok", "—"))
+        if dashboard:
+            dashboard.finish_job(job["key"])
         if not page.is_closed():
             if readable:
                 try:
@@ -427,27 +609,13 @@ async def run_job(job, page, entry, folder, save_state, show, test, protect=None
                     await asyncio.wait_for(page.close(), 5)
                 except (BrowserError, asyncio.TimeoutError):
                     pass
-        if not test and not cancelled:
-            wait_text = "Đang tạm dừng" if paused else f"Chờ {remaining // 60}p{remaining % 60:02d}s"
-            cur_ok = entry.get("ok")
-            gained = (cur_ok - prev_ok) if isinstance(cur_ok, int) else 0
-            if gained > 0:
-                icon = "✅"
-                ok_text = f"Xác nhận: {cur_ok} (+{gained})"
-            elif paused or reason != "Chờ lượt tiếp theo":
-                icon = "⚠️"
-                ok_text = f"Xác nhận: {cur_ok if cur_ok is not None else '—'}"
-            else:
-                icon = "🕒"
-                ok_text = f"Xác nhận: {cur_ok if cur_ok is not None else '—'}"
-            await send_telegram(f"{icon} {job['key']}\n{reason} · {wait_text}\n{ok_text}")
 
 
 class ScheduleError(Exception):
     """Abort the whole browser when a shared deadline cannot be secured."""
 
 
-async def coordinated_job(schedule, lease, job, page, entry, folder, save_state, show):
+async def coordinated_job(schedule, lease, job, page, entry, folder, save_state, show, dashboard=None):
     # If the runner is cancelled, leave the reservation to expire on Redis.
     async def protect(seconds):
         try:
@@ -455,7 +623,7 @@ async def coordinated_job(schedule, lease, job, page, entry, folder, save_state,
         except Exception:
             raise ScheduleError("Không thể gia hạn lịch chung") from None
 
-    await asyncio.wait_for(run_job(job, page, entry, folder, save_state, show, False, protect),
+    await asyncio.wait_for(run_job(job, page, entry, folder, save_state, show, False, protect, dashboard),
                            HARD_LIMIT + 90)
     try:
         await schedule.cooldown(lease, max(15, entry["due"] - time.time()))
@@ -466,8 +634,6 @@ async def coordinated_job(schedule, lease, job, page, entry, folder, save_state,
 async def run(pw, cfg, folder, show=False, test=False, schedule=None):
     queue = jobs(cfg, show)
     log("Website:", ", ".join(cfg["sites"]), "·", len(queue), "tác vụ")
-    if not test:
-        await send_telegram(f"🚀 Đã khởi động tool\nWebsite: {', '.join(cfg['sites'])} · {len(queue)} tác vụ")
     state_file = folder / "status.json"
     data = json.loads(state_file.read_text(encoding="utf8")) if state_file.exists() else {}
     for j in queue:
@@ -479,6 +645,12 @@ async def run(pw, cfg, folder, show=False, test=False, schedule=None):
 
     def save_state():
         save(state_file, data)
+
+    dashboard = None
+    tg_task = None
+    if not test and os.getenv("TG_BOT_TOKEN") and os.getenv("TG_CHAT_ID"):
+        dashboard = TelegramDashboard(folder, cfg["sites"], queue, data)
+        tg_task = asyncio.create_task(dashboard.loop())
 
     busy = {}
     ctx = None
@@ -501,6 +673,8 @@ async def run(pw, cfg, folder, show=False, test=False, schedule=None):
                         set_due(entry, time.time() + wait)
                         save_state()
                         log(job["key"], entry["step"], wait, "giây")
+                        if dashboard:
+                            dashboard.ping()
                         continue
                 if ctx is None:
                     ctx = await launch(pw, cfg, folder, show, test)
@@ -511,9 +685,9 @@ async def run(pw, cfg, folder, show=False, test=False, schedule=None):
                 page.set_default_timeout(12000)
                 args = (job, page, data[job["key"]], folder, save_state, show)
                 if lease is not None:
-                    task = asyncio.create_task(coordinated_job(schedule, lease, *args))
+                    task = asyncio.create_task(coordinated_job(schedule, lease, *args, dashboard=dashboard))
                 else:
-                    task = asyncio.create_task(run_job(*args, test))
+                    task = asyncio.create_task(run_job(*args, test, dashboard=dashboard))
                 busy[job["host"]] = (page, task)
                 peak = max(peak, len(busy))
             if busy:
@@ -546,6 +720,12 @@ async def run(pw, cfg, folder, show=False, test=False, schedule=None):
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        if tg_task:
+            tg_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await tg_task
+            with suppress(Exception):
+                await asyncio.wait_for(dashboard.push(stopped=True), 5)
         if ctx:
             await asyncio.wait_for(ctx.close(), 15)
 
