@@ -1527,7 +1527,7 @@
         const stepMatch = text.match(/\b(\d{1,2})\s*\/\s*(\d{1,2})\b/);
         const stepNum = stepMatch ? stepMatch[1] + '/' + stepMatch[2] : '';
         const hasProgress = !!pct && /followers|profile|tiktok/i.test(text);
-        const hasMainAction = chooseScreen || previewReal || !!inputProbe || hasConfirmButton;
+        const hasMainAction = chooseScreen || previewReal || !!liveForm || hasConfirmButton;
         const loading = !hasMainAction && (scanText || sendText || hasProgress || hasRealLoader());
         // Các nhánh bên dưới có thể return sớm. Không mang thời gian chờ qua màn mới.
         if (!loading) loadingState = null;
@@ -1633,7 +1633,7 @@
         // =====================================================
         // 5) BƯỚC 1: Ô NHẬP USERNAME / TÌM TÀI KHOẢN (ƯU TIÊN TRƯỚC LOADING)
         // =====================================================
-        if (inputProbe) {
+        if (liveForm) {
             unknownSince = 0;
             readySince = 0;
             limitSince = 0;
@@ -1712,6 +1712,12 @@
 
             const isPostSend = !scanHeading && (sent || sendText);
             const loadKey = isPostSend ? 'send' : (scanText || hasProgress ? 'scan' : 'load');
+            // Một lần quét đã bắt đầu là phản hồi cho yêu cầu tìm trước đó.
+            // Nếu web quay về form, không tính toàn bộ thời gian quét là lỗi tìm.
+            if (loadKey === 'scan' && searched) {
+                searched = filled = false;
+                searchAt = fillAt = 0;
+            }
             const timeout = loadKey === 'load' ? MAX_LOADING_MS : SCAN_FREEZE_MS;
             const percent = pct ? Number(pct[1]) : -1;
             const stage = stepMatch ? Number(stepMatch[1]) : -1;

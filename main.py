@@ -72,8 +72,18 @@ def load_config():
 
 # Chèn bộ đọc trong phạm vi của userscript, không gửi dữ liệu tới máy chủ khác.
 BRIDGE = """
+    // Chỉ ngừng hoạt ảnh CSS lặp vô hạn ở chế độ nền. Giữ nguyên
+    // chuyển cảnh hữu hạn, bộ đếm, hình ảnh và các điều khiển.
+    let lastMotionStep;
     Object.defineProperty(window,'__autotikLiteRead',{value: (saveNow) => {
         if(saveNow){accountTime();flush();}
+        if (liteMode && !saveNow && lastMotionStep !== currentStep) {
+            lastMotionStep = currentStep;
+            for (const animation of document.getAnimations()) {
+                if (animation instanceof CSSAnimation && animation.playState === 'running' &&
+                    animation.effect?.getTiming().iterations === Infinity) animation.pause();
+            }
+        }
         const wait = currentStatus.match(/^Chờ lượt tiếp theo · ([0-9]+):([0-9]{2})$/);
         return {step:stepNode.textContent,metric:metricNode.textContent,
             info:currentStatus, alert:errorNode.textContent,
@@ -146,9 +156,11 @@ async def launch(pw, cfg, folder, show=False, test=False):
     if cfg["browser"]=="msedge":
         opts["channel"]="msedge"
     if not show:
-        opts.update(viewport={"width":1024,"height":640}, reduced_motion="reduce",
+        # Giữ bố cục desktop, giảm số pixel cần vẽ và số luồng đồ họa.
+        opts.update(viewport={"width":1024,"height":640}, device_scale_factor=0.65,
+                    reduced_motion="reduce",
                     args=["--num-raster-threads=1", "--js-flags=--optimize-for-size",
-                          "--disable-smooth-scrolling", "--mute-audio"])
+                          "--disable-smooth-scrolling", "--mute-audio", "--disable-gpu"])
     if test:
         opts["offline"]=True
     ctx=await pw.chromium.launch_persistent_context(str(folder/"browser"), **opts)
@@ -358,6 +370,8 @@ async def main():
     parser.add_argument("--show",action="store_true",help="Hiện trình duyệt khi đến lịch chạy")
     args=parser.parse_args()
     cfg=load_config()
+    if sys.platform == "linux" and not args.show:
+        os.environ.setdefault("MALLOC_ARENA_MAX", "2")
     async with async_playwright() as pw:
         if args.test:
             with tempfile.TemporaryDirectory() as folder:
