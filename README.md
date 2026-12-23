@@ -75,6 +75,7 @@ Redis chỉ phối hợp khóa và thời gian chờ. Hồ sơ trình duyệt, s
 ### Thời gian chờ
 
 - Đồng hồ website từ 1 giây đến 24 giờ được cộng thêm 2 giây dự phòng. Mốc đã lưu vẫn có hiệu lực khi đồng hồ biến mất.
+- Nếu trang không có trạng thái nhận diện được trong hơn 20 giây, ứng dụng yêu cầu tải lại ngay khi phát hiện `Trang đứng yên không rõ trạng thái`. Không cần đợi 10 lỗi liên tiếp. Dòng `Đã tải lại trang · Tổng` cho biết bộ đếm tải lại đã tăng. Các lỗi khác vẫn dùng quy tắc riêng.
 - Giới hạn mỗi lượt là 720 giây, hoặc 120 giây không đổi trạng thái. Khi chạy nền, bước chọn tài khoản có giới hạn cộng dồn 120 giây qua các lần tải lại. Việc đọc và đóng trang có thể mất thêm thời gian.
 - Khi gặp popup, chế độ nền nhường lượt ngay và giữ lịch có sẵn từ website. Nếu chưa có lịch, tác vụ được hẹn lại sau 120 giây.
 - Trạng thái tạm dừng được lưu qua lần khởi động lại nếu còn thư mục dữ liệu. Dùng `--show` với cùng thư mục để tiếp tục thủ công.

@@ -313,6 +313,11 @@ async def watch(item, entry, save_state, show, test):
                     item["popup_logged"] = True
             else:
                 item["popup_logged"] = False
+            reloads = status.get("reloads")
+            if isinstance(reloads, int):
+                if reloads > item.get("last_reloads", reloads):
+                    log(job["key"], "Đã tải lại trang · Tổng", reloads)
+                item["last_reloads"] = reloads
             if observe(item, entry, status, now, time.time()):
                 save_state()
                 warning = status.get("warning") if status["alert"] else ""

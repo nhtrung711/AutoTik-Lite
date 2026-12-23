@@ -145,6 +145,36 @@ class Scheduling(unittest.IsolatedAsyncioTestCase):
 
 
 class OfflineBrowser(unittest.IsolatedAsyncioTestCase):
+    async def test_first_unknown_timeout_reloads(self):
+        cfg = dict(main.load_config(), sites=list(main.SITES), services=list(main.PATHS))
+        with tempfile.TemporaryDirectory() as tmp:
+            async with main.async_playwright() as pw:
+                ctx = await main.launch(pw, cfg, Path(tmp), test=True)
+                async def fixture(route):
+                    if route.request.resource_type == "document":
+                        await route.fulfill(content_type="text/html", body="<main>...</main>")
+                    else:
+                        await route.abort()
+                await ctx.route("**/*", fixture)
+                try:
+                    for job in main.jobs(cfg):
+                        with self.subTest(task=job["key"]):
+                            page = await ctx.new_page()
+                            try:
+                                await page.goto(job["url"])
+                                job["run"] = job["run"].replace("UNKNOWN_TIMEOUT_MS = 20_000", "UNKNOWN_TIMEOUT_MS = 100")
+                                async with page.expect_navigation(timeout=9000):
+                                    before = await main.read(page, job)
+                                self.assertEqual(page.url, job["url"])
+                                after = await main.read(page, job)
+                                self.assertEqual(after["reloads"], before["reloads"] + 1)
+                                self.assertEqual(after["errors"], before["errors"] + 1)
+                                self.assertEqual(after["ok"], before["ok"])
+                            finally:
+                                await page.close()
+                finally:
+                    await ctx.close()
+
     async def test_account_and_timers(self):
         cfg = dict(main.load_config(), username="test.711")
         jobs = main.jobs(cfg)

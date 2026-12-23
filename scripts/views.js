@@ -1632,7 +1632,11 @@
         if (!unknownSince) unknownSince = now;
         if (now - unknownSince > UNKNOWN_TIMEOUT_MS) {
             unknownSince = now;
-            if (bumpStepError('load', 'Trang đứng yên không rõ trạng thái')) return 10000;
+            const reason = 'Trang đứng yên không rõ trạng thái';
+            plus('errors');
+            setStep('Tải lại trang', reason, 'err');
+            reloadPage(reason);
+            return 10000;
         }
 
         setStep(
