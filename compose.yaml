@@ -1,0 +1,14 @@
+services:
+  autotikl:
+    build: .
+    restart: unless-stopped
+    init: true
+    shm_size: 512mb
+    stop_signal: SIGINT
+    stop_grace_period: 40s
+    volumes:
+      - state:/app/data
+      - ./config.json:/app/config.json:ro
+volumes:
+  state:
+

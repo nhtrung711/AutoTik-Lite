@@ -1,0 +1,15 @@
+{
+  "username": "nhtzxje.711",
+  "video": "https://www.tiktok.com/@nhtzxje.711/video/7692680442809486613",
+  "max_pages": 2,
+  "browser": "chromium",
+  "services": [
+    "follow",
+    "likes",
+    "views"
+  ],
+  "sites": [
+    "tikfollowers.com",
+    "tikfames.com"
+  ]
+}

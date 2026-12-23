@@ -1,0 +1,8 @@
+*
+!Dockerfile
+!requirements.txt
+!scripts/
+!scripts/**
+!config.json
+!main.py
+
