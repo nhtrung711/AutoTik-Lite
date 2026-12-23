@@ -10,6 +10,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+from urllib.parse import urlparse
 from datetime import datetime
 from contextlib import contextmanager, suppress
 
@@ -35,8 +36,56 @@ TG_IDLE_INTERVAL = 30.0
 TG_MIN_GAP = 2.0
 _tg_blocked_until = 0.0
 
+AD_DOMAINS_SAFE = (
+    "popads.net", "popcash.net", "propellerads.com", "monetag.com",
+    "hilltopads.net", "adsterra.com", "exoclick.com", "trafficjunky.net",
+    "clickadu.com", "acscdn.com", "onclkds.com", "onclickperformance.com",
+    "pushame.com", "propu.sh", "notifpush.com", "taboola.com", "outbrain.com",
+    "mgid.com", "revcontent.com", "adskeeper.com", "profitablegatecpm.com",
+    "highperformanceformat.com", "topcreativeformat.com", "effectivegatecpm.com",
+)
+AD_DOMAINS_STRICT = AD_DOMAINS_SAFE + (
+    "doubleclick.net", "googlesyndication.com", "googleadservices.com",
+    "adservice.google.com", "fundingchoicesmessages.google.com",
+    "adtrafficquality.google", "pubmatic.com", "criteo.com",
+    "rubiconproject.com", "openx.net", "adnxs.com", "casalemedia.com",
+)
+
 def log(*items):
     print(datetime.now().strftime("%H:%M:%S"), *items, flush=True)
+
+def _adblock_mode():
+    mode = (os.getenv("AUTOTIK_ADBLOCK") or "safe").strip().lower()
+    if mode in ("0", "off", "false", "no"):
+        return "off"
+    return "strict" if mode == "strict" else "safe"
+
+async def setup_adblock(ctx):
+    mode = _adblock_mode()
+    if mode == "off":
+        return
+    blocked = AD_DOMAINS_STRICT if mode == "strict" else AD_DOMAINS_SAFE
+
+    async def handle_route(route):
+        host = (urlparse(route.request.url).hostname or "").lower()
+        if host and any(host == d or host.endswith("." + d) for d in blocked):
+            await route.abort()
+            return
+        await route.continue_()
+
+    await ctx.route("**/*", handle_route)
+
+    def on_page(p):
+        async def _close_popup():
+            try:
+                if await p.opener() is not None and not p.is_closed():
+                    log("[ADBLOCK] Đóng tab popup:", (p.url or "about:blank")[:80])
+                    await p.close()
+            except Exception:
+                pass
+        asyncio.create_task(_close_popup())
+
+    ctx.on("page", on_page)
 
 def _tg_service_name():
     return (os.getenv("SERVICE_NAME") or os.getenv("AUTOTIK_SITE") or "AutoTik").strip()
@@ -412,6 +461,8 @@ async def launch(pw, cfg, folder, show=False, test=False):
             else:
                 await route.abort()
         await ctx.route("**/*",mock)
+    else:
+        await setup_adblock(ctx)
     return ctx
 
 def check_location(page, job):
@@ -633,7 +684,7 @@ async def coordinated_job(schedule, lease, job, page, entry, folder, save_state,
 
 async def run(pw, cfg, folder, show=False, test=False, schedule=None):
     queue = jobs(cfg, show)
-    log("Website:", ", ".join(cfg["sites"]), "·", len(queue), "tác vụ")
+    log("Website:", ", ".join(cfg["sites"]), "·", len(queue), "tác vụ · AdBlock:", _adblock_mode())
     state_file = folder / "status.json"
     data = json.loads(state_file.read_text(encoding="utf8")) if state_file.exists() else {}
     for j in queue:
