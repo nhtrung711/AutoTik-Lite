@@ -16,6 +16,7 @@ from datetime import datetime
 from contextlib import contextmanager, suppress
 
 from coordinator import connect
+from heartbeat import Heartbeat
 from scripts.bundle import assemble
 from playwright.async_api import async_playwright, Error as BrowserError
 
@@ -776,7 +777,7 @@ async def coordinated_job(schedule, lease, job, page, entry, folder, save_state,
         raise RuntimeError("Không lưu được lịch chung, dừng để tránh chạy trùng") from None
 
 
-async def run(pw, cfg, folder, show=False, test=False, schedule=None):
+async def run(pw, cfg, folder, show=False, test=False, schedule=None, heartbeat=None):
     queue = jobs(cfg, show)
     log("Website:", ", ".join(cfg["sites"]), "·", len(queue), "tác vụ · AdBlock:", "off (test)" if test else _adblock_mode())
     state_file = folder / "status.json"
@@ -803,6 +804,8 @@ async def run(pw, cfg, folder, show=False, test=False, schedule=None):
     worker_pages = []
     try:
         while True:
+            if heartbeat is not None:
+                heartbeat.tick()
             if (folder / "STOP").exists():
                 (folder / "STOP").unlink()
                 break
@@ -867,6 +870,8 @@ async def run(pw, cfg, folder, show=False, test=False, schedule=None):
                 continue
             await asyncio.sleep(max(0, min(5, min(pending) - time.time())))
     finally:
+        if heartbeat is not None:
+            heartbeat.close()
         tasks = [task for _, task in busy.values()]
         for task in tasks:
             task.cancel()
@@ -900,7 +905,8 @@ async def run_app(args, cfg):
             log("AutoTik Lite · tối đa",cfg["max_pages"],"trang · Ctrl+C để dừng")
             async with connect(os.getenv("AUTOTIK_REDIS_URL")) as schedule:
                 log("Lịch chung Redis" if schedule else "Lịch cục bộ, không đồng bộ giữa các máy")
-                await run(pw, cfg, folder, args.show, schedule=schedule)
+                heartbeat = Heartbeat(log) if os.getenv("AUTOTIK_HEARTBEAT") == "1" else None
+                await run(pw, cfg, folder, args.show, schedule=schedule, heartbeat=heartbeat)
 
 if __name__=="__main__":
     if hasattr(sys.stdout,"reconfigure"):

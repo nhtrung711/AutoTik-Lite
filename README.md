@@ -2,7 +2,7 @@
 
 AutoTik-Lite dùng Python 3.10+ và Playwright để quản lý ba tác vụ `follow`, `likes` và `views` trên **TikFollowers** và **TikFames**. Mỗi cặp website và tác vụ có lịch chạy riêng. Với `max_pages = 1`, mỗi tiến trình chỉ xử lý một tác vụ tại một thời điểm và tự đóng trình duyệt khi tất cả tác vụ đang chờ để tiết kiệm RAM.
 
-[Northflank](#northflank) · [Theo dõi qua Telegram](#theo-dõi-qua-telegram) · [Cấu hình](#cấu-hình) · [AdBlock](#adblock) · [Đọc log](#đọc-log) · [Chẩn đoán popup](#chẩn-đoán-popup) · [Kiểm thử](#kiểm-thử) · [Docker Compose](#docker-compose) · [Windows](#windows)
+[Northflank](#northflank) · [Liveness Check](#liveness-check-trên-northflank) · [Theo dõi qua Telegram](#theo-dõi-qua-telegram) · [Cấu hình](#cấu-hình) · [AdBlock](#adblock) · [Đọc log](#đọc-log) · [Chẩn đoán popup](#chẩn-đoán-popup) · [Kiểm thử](#kiểm-thử) · [Docker Compose](#docker-compose) · [Windows](#windows)
 
 ---
 
@@ -34,6 +34,29 @@ Bảng dưới đây minh họa cách chia đều 6 tác vụ (khi bật đủ 3
 2. Trong **Logs**, chọn bản triển khai mới nhất và kiểm tra dòng `Website` để chắc chắn tiến trình nhận đúng tên miền và số tác vụ.
 3. Đối chiếu hai dòng `Website` và loại lịch giữa hai dịch vụ. Nếu cả hai cùng nhận một website và đều dùng `Lịch cục bộ`, tác vụ có thể chạy trùng.
 4. Trong **Metrics** và **Events**, theo dõi RAM, CPU và số lần khởi động lại. Nếu xuất hiện `OOMKilled`, kiểm tra mức RAM ngay trước thời điểm đó.
+
+### Liveness Check trên Northflank
+
+Docker bật sẵn `AUTOTIK_HEARTBEAT=1`. Vòng lặp điều phối ghi nhịp vào `/tmp/autotik-heartbeat` trong từng container khoảng 15 giây một lần, kể cả khi đang chờ lịch hoặc tạm dừng tác vụ. Không cần volume, cổng mạng hay Telegram để kiểm tra. Mỗi lần chạy `--test` đều bỏ qua việc ghi nhịp.
+
+Thiết lập lần lượt cho `autotik-lite` và `autotik-lite-2` theo [hướng dẫn của Northflank](https://northflank.com/docs/v1/application/observe/configure-health-checks).
+
+1. Chờ pod mới chạy image có [heartbeat.py](./heartbeat.py). Trong **Logs** tìm `[Health] Heartbeat hoạt động`.
+2. Mở **Shell** của pod đó và chạy `python /app/heartbeat.py`. Chỉ bật kiểm tra khi lệnh trả về `OK`. Nếu thiếu tệp Python, kiểm tra bản triển khai. Nếu thiếu nhịp, kiểm tra log khởi động, quyền ghi vào `/tmp` và biến `AUTOTIK_HEARTBEAT`.
+3. Vào **More → Health checks → Add health check** hoặc **Observe → Health → Add health checks**. Chọn **Liveness**, giao thức **CMD**, nhập lệnh ở bước 2 vào ô **Command**. Giữ nguyên **CMD override** của dịch vụ.
+4. Trong **Advanced**, nhập các giá trị đề xuất bên dưới rồi chọn **Save changes**. Vào **Observe → Health** của pod mới, chờ lần kiểm tra thành công đầu tiên trước khi làm tương tự cho dịch vụ còn lại.
+
+| Mục | Giá trị |
+| --- | --- |
+| Initial delay | 60 giây |
+| Interval | 30 giây |
+| Timeout | 10 giây |
+| Max failures | 3 |
+| Success threshold (nếu hiển thị) | 1 |
+
+Lệnh đọc thời điểm ghi bằng đồng hồ đơn điệu của hệ điều hành. Lệnh trả mã 0 khi nhịp còn mới, mã 1 nếu nhịp thiếu, hỏng, ở tương lai hoặc đã quá 90 giây. Với cấu hình trên, khi vòng lặp ngừng ghi, Northflank thường phát hiện 3 lần thất bại liên tiếp sau khoảng 150–180 giây tính từ nhịp cuối và bắt đầu khởi động lại container.
+
+Nhịp cho biết vòng lặp điều phối còn chạy. Một trang riêng lẻ bị chậm hoặc Telegram mất kết nối vẫn có thể đi kèm kết quả `OK`. Theo dõi tiến độ từng tác vụ qua **Logs**. Khi có lỗi ghi nhịp, xem thông báo `[Health]` và **Events**. Nếu cần quay về image cũ chưa có lệnh kiểm tra, hãy gỡ Liveness Check trước để tránh khởi động lại liên tục.
 
 ---
 
@@ -153,7 +176,7 @@ python -m unittest discover -s tests -v
 - Lệnh đầu chạy trên trang mô phỏng với thư mục tạm, không gửi yêu cầu thật tới website và không gửi tin nhắn Telegram.
 - Lệnh thứ hai chạy [bộ kiểm thử](./tests). Bài tích hợp Redis cần biến `TEST_REDIS_URL` trỏ tới cơ sở dữ liệu thử nghiệm riêng.
 
-Bộ kiểm thử có **30 bài** khi bật Redis thử nghiệm. Các bài kiểm tra bao gồm nhường lượt, lưu thời hạn, khôi phục trạng thái, đồng bộ Redis, Telegram giả lập và kiểm tra cache bằng Chromium trên máy cục bộ. `--test` dùng trình mô phỏng riêng và tắt AdBlock. Kết quả ngoại tuyến không đo giới hạn CPU, RAM hay hoạt động của trang thật.
+Bộ kiểm thử có **37 bài** khi bật Redis thử nghiệm. Các bài kiểm tra bao gồm nhường lượt, lưu thời hạn, khôi phục trạng thái, đồng bộ Redis, heartbeat của vòng lặp điều phối, Telegram giả lập và kiểm tra cache bằng Chromium trên máy cục bộ. `--test` dùng trình mô phỏng riêng và tắt AdBlock. Kết quả ngoại tuyến không đo giới hạn CPU, RAM hay hoạt động của trang thật.
 
 ### Dùng script riêng
 

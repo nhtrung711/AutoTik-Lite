@@ -20,13 +20,15 @@ RUN useradd --create-home --uid 10001 runner && \
     mkdir -p /app/data && \
     chown runner /app/data
 
-COPY main.py coordinator.py config.json ./
+COPY main.py coordinator.py heartbeat.py config.json ./
 COPY scripts ./scripts
 
-RUN chmod 755 scripts && chmod 644 main.py coordinator.py config.json scripts/*.js scripts/bundle.py
+RUN chmod 755 scripts && chmod 644 main.py coordinator.py heartbeat.py config.json scripts/*.js scripts/bundle.py
 
 USER runner
 
 RUN python main.py --test
+
+ENV AUTOTIK_HEARTBEAT=1
 
 CMD ["python", "main.py"]
