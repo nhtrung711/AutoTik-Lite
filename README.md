@@ -2,7 +2,7 @@
 
 AutoTik-Lite dùng Python 3.10+ và Playwright để quản lý ba tác vụ `follow`, `likes` và `views` trên **TikFollowers** và **TikFames**. Mỗi cặp website và tác vụ có lịch chạy riêng. Với `max_pages = 1`, mỗi tiến trình chỉ xử lý một tác vụ tại một thời điểm và tự đóng trình duyệt khi tất cả tác vụ đang chờ để tiết kiệm RAM.
 
-[Northflank](#northflank) · [Liveness Check](#liveness-check-trên-northflank) · [Theo dõi qua Telegram](#theo-dõi-qua-telegram) · [Cấu hình](#cấu-hình) · [AdBlock](#adblock) · [Đọc log](#đọc-log) · [Chẩn đoán popup](#chẩn-đoán-popup) · [Kiểm thử](#kiểm-thử) · [Docker Compose](#docker-compose) · [Windows](#windows)
+[Northflank](#northflank) · [Liveness Check](#liveness-check-trên-northflank) · [Theo dõi qua Telegram](#theo-dõi-qua-telegram) · [Cảnh báo](#cảnh-báo-tác-vụ-chậm) · [Tài nguyên và thống kê ngày](#tài-nguyên-và-thống-kê-ngày) · [Cấu hình](#cấu-hình) · [AdBlock](#adblock) · [Đọc log](#đọc-log) · [Chẩn đoán popup](#chẩn-đoán-popup) · [Kiểm thử](#kiểm-thử) · [Docker Compose](#docker-compose) · [Windows](#windows)
 
 ---
 
@@ -68,9 +68,38 @@ Telegram là tùy chọn. Mỗi dịch vụ tạo một bảng điều khiển t
 | --- | --- |
 | `TG_BOT_TOKEN` | Token bot từ `@BotFather`. Đặt trong phần biến bí mật của dịch vụ. |
 | `TG_CHAT_ID` | ID chat cá nhân hoặc nhóm nhận bảng. Với chat cá nhân, mở bot và nhấn **Start** trước. |
+| `TG_STALL_MINUTES` | Ngưỡng cảnh báo tác vụ chậm, mặc định 30 phút. Đặt 0 để tắt. |
 | `SERVICE_NAME` | Tên hiển thị tùy chọn, mặc định lấy `AUTOTIK_SITE` rồi đến `AutoTik`. |
 
 Nếu thiếu một biến Telegram hoặc giá trị chỉ gồm khoảng trắng, ứng dụng bỏ qua Telegram và tiếp tục chạy. Nếu bot báo lỗi, xem log `[TG]` trên dịch vụ. Không chia sẻ token hay ảnh chụp biến môi trường.
+
+### Cảnh báo tác vụ chậm
+
+Ứng dụng theo dõi từng cặp website và tác vụ riêng. Mặc định, nếu đã đến lượt mà không có tiến triển mới trong **30 phút**, bot gửi một tin có thông báo và ghi tên tác vụ trên bảng. Các tác vụ chậm cùng lúc được gộp vào một tin. Dùng `TG_STALL_MINUTES` để đổi ngưỡng theo phút, từ 1 đến 1440. Đặt `0` để tắt riêng cảnh báo này. Nếu biến trống hoặc sai, ứng dụng dùng 30 phút.
+
+- Tác vụ tạm dừng hoặc chưa đến hạn không bị cảnh báo. Đồng hồ web và lịch chung Redis đặt lại mốc theo dõi về giờ đến lượt. Khoảng hẹn ngắn để thử lại sau lỗi chỉ hoãn gửi đến lần chạy tiếp theo.
+- Khi quét, chọn tài khoản, gửi hoặc chờ web xác nhận, một bước mới hoặc phần trăm cao hơn trong bước đó được tính là tiến triển. Tải lại và lặp lại mốc cũ không tự xóa cảnh báo. Có thêm xác nhận sẽ bắt đầu chu kỳ theo dõi mới.
+- Bot chỉ báo một lần cho mỗi đợt chậm đã gửi thành công. Các lần gửi cảnh báo cách nhau ít nhất 60 giây. Khi Telegram báo giới hạn, ứng dụng vẫn tuân thủ thời gian chờ của Telegram. Mốc cảnh báo nằm trong RAM và bắt đầu lại khi khởi động tiến trình.
+- Cảnh báo chỉ phục vụ theo dõi. Ứng dụng giữ nguyên lịch xử lý. Nếu cả tiến trình treo thì bot cũng có thể dừng, khi đó [Liveness Check](#liveness-check-trên-northflank) đảm nhiệm việc phát hiện.
+
+### Tài nguyên và thống kê ngày
+
+Ví dụ một phần bảng Telegram với số liệu minh họa cho **một dịch vụ**.
+
+```text
+CPU 50% · RAM 352/512 MiB · Uptime 3h12m
+Hôm nay · OK 14 · Lỗi bước 6 · Lượt lỗi 1
+Popup chặn 2 · Sau OK 3 · Restart 0
+```
+
+- **CPU** là mức dùng trung bình giữa hai lần lấy mẫu so với hạn mức CPU của nhóm tiến trình Linux (cgroup). Ví dụ 0,1 vCPU trên gói 0,2 vCPU tương ứng 50%. Nếu không có hạn mức, bảng hiển thị số vCPU sử dụng. Mẫu đầu chưa đủ dữ liệu để tính CPU.
+- **RAM** tính theo MiB, gồm cả Chromium và bộ nhớ đệm mà cgroup ghi nhận. Số liệu có thể khác biểu đồ Northflank. Ứng dụng lấy mẫu khi cập nhật bảng, cách nhau ít nhất 15 giây. Dấu `—` cho biết chưa có số đo hoặc môi trường thiếu tệp cgroup cần thiết. **Uptime** là thời gian chạy của phiên điều phối hiện tại.
+- Nếu ứng dụng phát hiện cgroup dùng chung hoặc không đọc được danh sách tiến trình của nhóm, trên Linux bảng sẽ ghi **Tiến trình** và đo Python cùng các tiến trình con. CPU khi đó được tính bằng vCPU. RAM là tổng RSS ước tính, có thể tính trùng các trang bộ nhớ dùng chung. Khi cần kiểm tra hạn mức hoặc tình trạng thiếu RAM, đối chiếu **Metrics** và **Events** trong Northflank.
+- **Tổng OK** và **Lỗi bước** bên cạnh từng tác vụ vẫn là bộ đếm tích lũy của script. Mục **Hôm nay** chỉ cộng các lần tăng quan sát được trong từng lượt từ khi bật bản này. Giá trị đầu tiên là mốc so sánh. Một lần thử lại có thể làm tăng lỗi bước rồi vẫn nhận được OK. **Lượt lỗi** chỉ tính lượt kết thúc lỗi khi không có xác nhận, lịch web hoặc popup chặn. Mỗi popup chặn hoặc popup sau xác nhận được tính riêng theo lượt.
+- **Restart** đếm số lần tiến trình khởi động lại với cùng tệp `data/daily.json`, bao gồm cả triển khai lại. Lần đầu tạo tệp có giá trị 0. Số này có thể khác bộ đếm restart của pod trong Northflank.
+- Tệp `data/daily.json` lưu tối đa 14 ngày có bản ghi, gồm tổng restart và số liệu từng tác vụ. Ngày tính theo múi giờ tiến trình, mặc định trong Docker là giờ Việt Nam. Các số liệu trong ngày được cộng theo website và tác vụ kể cả khi thay đổi mục tiêu. Ứng dụng vẫn lưu khi không bật Telegram. Muốn giữ lịch sử qua thay pod, cần một volume riêng cho mỗi dịch vụ tại `/app/data`. Nếu tệp mất, thống kê bắt đầu lại.
+
+Để xem lịch sử trong **Shell** của dịch vụ, chạy `python -m json.tool /app/data/daily.json`.
 
 ### Nhịp cập nhật và khởi động lại
 
@@ -136,8 +165,19 @@ Bộ lọc dùng quy tắc của Chromium để cho phép trình duyệt tận d
 | `Xác nhận` tăng | Website báo thêm một lượt thành công (không đo trực tiếp biến động trên TikTok). |
 | `Chờ lượt tiếp theo` | Đã lưu mốc đến hạn và nhường trang. Xem trường `next` trong `data/status.json` khi không có log mới. |
 | `Xác minh / Popup, nhường lượt · 120s` | Chỉ tác vụ gặp popup bị hẹn lại. Tác vụ khác vẫn chạy bình thường nếu đến hạn. |
+| `Lỗi bước tạm thời` | Số lỗi bước vừa tăng. Chờ kết quả cuối lượt trước khi kết luận. |
+| `Lượt lỗi` | Lượt kết thúc do lỗi, ví dụ hết thời gian hoặc trang không phản hồi. |
+| `Popup chặn lượt` | Xuất hiện hộp thoại khi chưa có xác nhận mới hay lịch web. |
+| `Popup sau xác nhận` | Đã thấy số xác nhận tăng trong lượt này trước hoặc cùng lúc phát hiện popup. Giữ nguyên lịch đã nhận. |
 | `Lỗi chọn` hoặc `Lỗi tải` lặp lại | Kiểm tra tệp gần nhất (ví dụ `data/tikfames.com-likes.json`) để xem tối đa 100 sự kiện. |
 | `[TG] Lỗi HTTP` / `[TG] Không gửi được` | Lỗi kết nối tới Telegram API (kiểm tra lại `TG_BOT_TOKEN`, `TG_CHAT_ID` hoặc mạng). Không ảnh hưởng luồng chạy chính. |
+
+### Giới hạn log và chẩn đoán
+
+- Hàm ghi log của ứng dụng xuất tối đa 120 dòng mỗi 60 giây, tối đa 1.024 byte nội dung mỗi dòng. Khi vượt ngưỡng, dòng tiếp theo cho biết số dòng đã bỏ qua. Northflank quản lý thời gian lưu log trên nền tảng.
+- Với Docker Compose, mỗi container dùng trình ghi `json-file` với tối đa 3 tệp, xoay tệp ở 5 MB. Cấu hình này áp dụng khi Compose tạo container mới.
+- Ứng dụng chỉ giữ bản chẩn đoán gần nhất cho từng cặp website và tác vụ. Bản trạng thái chi tiết tối đa 64 KiB và 100 sự kiện, ưu tiên sự kiện mới. Mỗi tệp popup tối đa 4 KiB. Khi khởi động và định kỳ mỗi giờ, ứng dụng dọn tệp chẩn đoán quá 7 ngày hoặc vượt giới hạn, kể cả tệp tạm tương ứng.
+- Phạm vi dọn chỉ gồm tên tệp chẩn đoán đã biết trong `data/` và `data/popups/`. Lịch `status.json`, tệp Telegram, thống kê ngày và hồ sơ Chromium được giữ riêng. Giới hạn này không đặt hạn mức cho toàn bộ volume.
 
 ### Quy tắc thời gian chờ
 
@@ -176,7 +216,7 @@ python -m unittest discover -s tests -v
 - Lệnh đầu chạy trên trang mô phỏng với thư mục tạm, không gửi yêu cầu thật tới website và không gửi tin nhắn Telegram.
 - Lệnh thứ hai chạy [bộ kiểm thử](./tests). Bài tích hợp Redis cần biến `TEST_REDIS_URL` trỏ tới cơ sở dữ liệu thử nghiệm riêng.
 
-Bộ kiểm thử có **37 bài** khi bật Redis thử nghiệm. Các bài kiểm tra bao gồm nhường lượt, lưu thời hạn, khôi phục trạng thái, đồng bộ Redis, heartbeat của vòng lặp điều phối, Telegram giả lập và kiểm tra cache bằng Chromium trên máy cục bộ. `--test` dùng trình mô phỏng riêng và tắt AdBlock. Kết quả ngoại tuyến không đo giới hạn CPU, RAM hay hoạt động của trang thật.
+Bộ kiểm thử có **60 bài** khi bật Redis thử nghiệm. Các bài kiểm tra bao gồm nhường lượt, lưu thời hạn, khôi phục trạng thái, đồng bộ Redis, heartbeat của vòng lặp điều phối, Telegram giả lập, cảnh báo, đọc cgroup, thống kê qua nửa đêm, giới hạn dữ liệu và kiểm tra cache bằng Chromium trên máy cục bộ. `--test` dùng trình mô phỏng riêng và tắt AdBlock. Kết quả ngoại tuyến không đo giới hạn CPU, RAM hay hoạt động của trang thật.
 
 ### Dùng script riêng
 

@@ -17,6 +17,7 @@ from contextlib import contextmanager, suppress
 
 from coordinator import connect
 from heartbeat import Heartbeat
+import monitoring
 from scripts.bundle import assemble
 from playwright.async_api import async_playwright, Error as BrowserError
 
@@ -57,8 +58,13 @@ AD_DOMAINS_STRICT = AD_DOMAINS_SAFE + (
     "rubiconproject.com", "openx.net", "adnxs.com", "casalemedia.com",
 )
 
+_log_budget = monitoring.LogBudget()
+
+
 def log(*items):
-    print(datetime.now().strftime("%H:%M:%S"), *items, flush=True)
+    line = _log_budget.line(" ".join(map(str, items)))
+    if line is not None:
+        print(datetime.now().strftime("%H:%M:%S"), line, flush=True)
 
 def _adblock_mode():
     mode = (os.getenv("AUTOTIK_ADBLOCK") or "safe").strip().lower()
@@ -202,7 +208,8 @@ def _progress_bar(metric):
 class TelegramDashboard:
     """Giữ duy nhất 1 tin nhắn bảng điều khiển và cập nhật tại chỗ."""
 
-    def __init__(self, folder, sites, queue, data):
+    def __init__(self, folder, sites, queue, data, monitor=None):
+        self.monitor = monitor
         self.state_path = folder / "tg_dashboard.json"
         self.sites = list(sites)
         self.queue = queue
@@ -262,7 +269,13 @@ class TelegramDashboard:
         else:
             summary = f"💤 Đang chờ lịch · Tổng OK: {total_ok}"
 
-        lines = [title, summary, ""]
+        lines = [title, summary]
+        if self.monitor:
+            lines.extend([self.monitor.resources.sample(), self.monitor.daily.summary()])
+            late = self.monitor.stalled()
+            if late and not stopped:
+                lines.append("⚠️ Chậm tiến độ · " + ", ".join(late))
+        lines.append("")
         now_wall = time.time()
         single_site = len(self.sites) == 1
         for job in self.queue:
@@ -277,13 +290,13 @@ class TelegramDashboard:
             if key in self.active:
                 bar = _progress_bar(entry.get("metric"))
                 lines.append(f"⏳ {label} · {step}")
-                detail = f"{bar} · OK: {ok} · Lỗi: {errors}" if bar else f"OK: {ok} · Lỗi: {errors}"
+                detail = f"{bar} · OK: {ok} · Lỗi bước: {errors}" if bar else f"OK: {ok} · Lỗi bước: {errors}"
                 lines.append(f"   {detail}")
                 if entry.get("alert"):
                     lines.append(f"   ⚠️ {str(entry['alert'])[:80]}")
             elif paused:
                 lines.append(f"⏸ {label} · Đã tạm dừng")
-                lines.append(f"   OK: {ok} · Lỗi: {errors}")
+                lines.append(f"   OK: {ok} · Lỗi bước: {errors}")
             else:
                 due = entry.get("due") or 0
                 rem = max(0, round(due - now_wall))
@@ -291,9 +304,30 @@ class TelegramDashboard:
                 normal_steps = ("Đợi chạy", "Chờ lượt tiếp theo", "Chờ lịch chung")
                 icon = "🕒" if step in normal_steps else "⚠️"
                 lines.append(f"{icon} {label} · {step[:45]} ({wait_str})")
-                lines.append(f"   OK: {ok} · Lỗi: {errors}")
+                lines.append(f"   OK: {ok} · Lỗi bước: {errors}")
+                if entry.get("outcome"):
+                    lines.append(f"   {entry['outcome']}")
 
         return "\n".join(lines)
+
+    async def notify_stalls(self, now):
+        monitor = self.monitor
+        if not monitor or now < monitor.retry_at:
+            return
+        late = [key for key in monitor.stalled() if key not in monitor.notified]
+        if not late:
+            return
+        # The scheduler can advance while this single Telegram writer awaits I/O.
+        starts = {k: monitor.since[k] for k in late}
+        message = (f"⚠️ Chưa có tiến triển mới ít nhất {monitor.threshold//60} phút"
+                   + "\n" + "\n".join(late) + "\nKiểm tra Logs và Health trên Northflank.")
+        monitor.retry_at = now + 60
+        if await asyncio.to_thread(send_telegram_sync, message):
+            monitor.notified.update(k for k in late if monitor.since[k] == starts[k])
+        # Leave the next dashboard edit to the rate-limited writer loop.
+        self.last_attempt = time.monotonic()
+        self.ping()
+        return True
 
     async def push(self, stopped=False):
         self.wake.clear()
@@ -301,6 +335,8 @@ class TelegramDashboard:
             return
         now = time.monotonic()
         self.last_attempt = now
+        if not stopped and (self.stopping or await self.notify_stalls(now)):
+            return
         content = self.render(stopped=stopped)
         if content == self.last_text and now - self.last_sent < TG_HEARTBEAT:
             return
@@ -572,6 +608,8 @@ def observe(item, entry, status, now, wall):
     seen = item.setdefault("milestones", {})
     pct = re.search(r"(?<!\d)(\d{1,3})%", status.get("metric") or "")
     progress = min(100, int(pct[1])) if pct else 0
+    if item.get("monitor"):
+        item["monitor"].observe(item, status, step, progress)
     if step != "Tải lại trang" and progress > seen.get(step, -1):
         seen[step] = progress
         item["changed"] = now
@@ -614,10 +652,10 @@ def expired(item, now, test):
             or now - item["changed"] >= IDLE_LIMIT)
 
 
-def report_popup(folder, job, popup):
+def report_popup(folder, job, popup, after_ok=False):
     """Log only fixed labels and known phrases. Keep the excerpt in a bounded local file."""
     if not isinstance(popup, dict):
-        log(job["key"], "[POPUP] Không có chi tiết")
+        log(job["key"], "[POPUP]", "Sau xác nhận · Không có chi tiết" if after_ok else "Không có chi tiết")
         return
     phrase = popup.get("phrase")
     if phrase not in ("verify you are human", "checking your browser", "security check",
@@ -635,6 +673,8 @@ def report_popup(folder, job, popup):
                 reason += f" · Có từ khóa {name}"
     if popup.get("form"):
         reason += " · Ẩn nội dung biểu mẫu"
+    if after_ok:
+        reason = "Sau xác nhận · " + reason
     log(job["key"], "[POPUP]", reason)
     if folder is None:
         return
@@ -642,11 +682,11 @@ def report_popup(folder, job, popup):
         path = folder / "popups"
         path.mkdir(mode=0o700, exist_ok=True)
         excerpt = popup.get("excerpt")
-        save(path / (job["host"] + "-" + job["service"] + ".json"), {
+        monitoring.diagnostic(path / (job["host"] + "-" + job["service"] + ".json"), {
             "time": datetime.now().astimezone().isoformat(timespec="seconds"),
             "task": job["key"], "reason": reason,
             "excerpt": excerpt[:180] if dialog and not popup.get("form") and isinstance(excerpt, str) else "",
-        })
+        }, log, monitoring.POPUP_BYTES)
     except OSError as exc:
         log(job["key"], "[POPUP] Không lưu được chi tiết", type(exc).__name__)
 
@@ -664,20 +704,26 @@ async def watch(item, entry, save_state, show, test):
             status = None
         now = time.monotonic()
         if status:
+            before = item.get("turn_reloads", 0)
+            changed = observe(item, entry, status, now, time.time())
             if status["step"] == "Xác minh / Popup":
+                item["popup_seen"] = True
                 if not item.get("popup_logged"):
-                    report_popup(item.get("folder"), job, status.get("popup"))
+                    item["after_ok"] = bool(item.get("confirmed"))
+                    report_popup(item.get("folder"), job, status.get("popup"), item["after_ok"])
                     item["popup_logged"] = True
             else:
                 item["popup_logged"] = False
-            before = item.get("turn_reloads", 0)
-            if observe(item, entry, status, now, time.time()):
+            if changed:
                 if item.get("turn_reloads", 0) > before:
                     log(job["key"], "Đã tải lại trang · Tổng", status["reloads"],
                         "· Trong lượt", item["turn_reloads"])
                 save_state()
                 warning = status.get("warning") if status["alert"] else ""
-                log(job["key"], status["step"], status["metric"], "· Xác nhận",
+                label = status["step"]
+                if label == "Xác minh / Popup" and item.get("after_ok"):
+                    label = "Popup sau xác nhận"
+                log(job["key"], label, status["metric"], "· Xác nhận",
                     status["ok"], status["alert"], (warning or "")[:140])
                 if dashboard:
                     dashboard.ping()
@@ -704,9 +750,11 @@ async def watch(item, entry, save_state, show, test):
     return "Trang đã đóng"
 
 
-async def run_job(job, page, entry, folder, save_state, show, test, protect=None, dashboard=None):
+async def run_job(job, page, entry, folder, save_state, show, test, protect=None, dashboard=None, monitor=None):
     start = time.monotonic()
     item = dict(page=page, job=job, folder=folder, start=start, changed=start, last_log=0)
+    item["monitor"] = monitor
+    entry.pop("outcome", None)
     item["protect"] = protect
     item["dashboard"] = dashboard
     reason, delay = "Đã dừng", 0
@@ -731,7 +779,7 @@ async def run_job(job, page, entry, folder, save_state, show, test, protect=None
                 if snap:
                     observe(item, entry, snap, time.monotonic(), time.time())
                     snap.pop("popup", None)
-                    save(folder / (job["host"] + "-" + job["service"] + ".json"), snap)
+                    monitoring.diagnostic(folder / (job["host"] + "-" + job["service"] + ".json"), snap, log)
             except (BrowserError, asyncio.TimeoutError, RuntimeError):
                 readable = False
         paused = entry.get("paused", False)
@@ -739,9 +787,12 @@ async def run_job(job, page, entry, folder, save_state, show, test, protect=None
             reason = "Chờ lượt tiếp theo"
         entry.update(step=reason, paused=paused)
         set_due(entry, item.get("due", time.time() + delay))
+        if monitor:
+            monitor.finish(item, entry, reason)
         save_state()
         remaining = max(0, round(entry["due"] - time.time()))
-        log(job["key"], reason, "" if paused else f"· {remaining}s", "· Xác nhận", entry.get("ok", "—"))
+        label = (entry["outcome"] + " · " if entry.get("outcome") else "") + reason
+        log(job["key"], label, "" if paused else f"· {remaining}s", "· Xác nhận", entry.get("ok", "—"))
         if dashboard:
             dashboard.finish_job(job["key"])
         if not page.is_closed():
@@ -761,7 +812,7 @@ class ScheduleError(Exception):
     """Abort the whole browser when a shared deadline cannot be secured."""
 
 
-async def coordinated_job(schedule, lease, job, page, entry, folder, save_state, show, dashboard=None):
+async def coordinated_job(schedule, lease, job, page, entry, folder, save_state, show, dashboard=None, monitor=None):
     # If the runner is cancelled, leave the reservation to expire on Redis.
     async def protect(seconds):
         try:
@@ -769,7 +820,7 @@ async def coordinated_job(schedule, lease, job, page, entry, folder, save_state,
         except Exception:
             raise ScheduleError("Không thể gia hạn lịch chung") from None
 
-    await asyncio.wait_for(run_job(job, page, entry, folder, save_state, show, False, protect, dashboard),
+    await asyncio.wait_for(run_job(job, page, entry, folder, save_state, show, False, protect, dashboard, monitor),
                            HARD_LIMIT + 90)
     try:
         await schedule.cooldown(lease, max(15, entry["due"] - time.time()))
@@ -792,10 +843,13 @@ async def run(pw, cfg, folder, show=False, test=False, schedule=None, heartbeat=
     def save_state():
         save(state_file, data)
 
+    monitor = None if test else monitoring.Monitor(folder, data, queue, log)
+    diagnostic_names = [f"{host}-{service}" for host in SITES for service in PATHS]
+    next_cleanup = 0
     dashboard = None
     tg_task = None
     if not test and telegram_enabled():
-        dashboard = TelegramDashboard(folder, cfg["sites"], queue, data)
+        dashboard = TelegramDashboard(folder, cfg["sites"], queue, data, monitor)
         tg_task = asyncio.create_task(dashboard.loop())
 
     busy = {}
@@ -806,6 +860,9 @@ async def run(pw, cfg, folder, show=False, test=False, schedule=None, heartbeat=
         while True:
             if heartbeat is not None:
                 heartbeat.tick()
+            if monitor and time.monotonic() >= next_cleanup:
+                monitoring.prune(folder, diagnostic_names, time.time(), log)
+                next_cleanup = time.monotonic() + 3600
             if (folder / "STOP").exists():
                 (folder / "STOP").unlink()
                 break
@@ -820,6 +877,8 @@ async def run(pw, cfg, folder, show=False, test=False, schedule=None, heartbeat=
                         entry = data[job["key"]]
                         entry["step"] = "Chờ lịch chung"
                         set_due(entry, time.time() + wait)
+                        entry.pop("outcome", None)
+                        monitor.reset(job["key"], entry["due"])
                         save_state()
                         log(job["key"], entry["step"], wait, "giây")
                         if dashboard:
@@ -839,9 +898,9 @@ async def run(pw, cfg, folder, show=False, test=False, schedule=None, heartbeat=
                 page.set_default_timeout(12000)
                 args = (job, page, data[job["key"]], folder, save_state, show)
                 if lease is not None:
-                    task = asyncio.create_task(coordinated_job(schedule, lease, *args, dashboard=dashboard))
+                    task = asyncio.create_task(coordinated_job(schedule, lease, *args, dashboard=dashboard, monitor=monitor))
                 else:
-                    task = asyncio.create_task(run_job(*args, test, dashboard=dashboard))
+                    task = asyncio.create_task(run_job(*args, test, dashboard=dashboard, monitor=monitor))
                 busy[job["host"]] = (page, task)
                 peak = max(peak, len(busy))
             if busy:

@@ -6,6 +6,7 @@
 !config.json
 !main.py
 !heartbeat.py
+!monitoring.py
 
 !coordinator.py
 scripts/__pycache__/

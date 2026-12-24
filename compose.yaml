@@ -10,6 +10,12 @@ services:
       - SERVICE_NAME
       - TG_BOT_TOKEN
       - TG_CHAT_ID
+      - TG_STALL_MINUTES
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "3"
     shm_size: 512mb
     stop_signal: SIGINT
     stop_grace_period: 40s
