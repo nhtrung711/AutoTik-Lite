@@ -718,11 +718,11 @@ def eligible(queue, data, busy, maximum, now):
             chosen.append(job)
     return chosen
 
+
 async def launch(pw, cfg, folder, show=False, test=False):
     is_linux = sys.platform.startswith("linux")
-
-    # Linux: chạy headed qua Xvfb để tránh bị Cloudflare đánh giá là headless.
-    # Windows: giữ headless khi không dùng --show.
+    # Linux (Docker/Northflank): chạy headed qua Xvfb để tránh bị Cloudflare
+    # đánh giá là headless. Windows: headless khi không --show.
     # Test: luôn headless để không cần màn hình.
     headless = test or (not show and not is_linux)
 
@@ -732,27 +732,29 @@ async def launch(pw, cfg, folder, show=False, test=False):
         "service_workers": "block",
         "locale": "en-US",
         "timezone_id": "Asia/Ho_Chi_Minh",
+        "args": [
+            "--no-sandbox",
+            "--disable-dev-shm-usage",
+            "--mute-audio",
+            "--disable-smooth-scrolling",
+            "--num-raster-threads=1",
+            "--js-flags=--optimize-for-size",
+        ],
     }
 
     if cfg["browser"] == "msedge":
         opts["channel"] = "msedge"
 
-    if not show:
-        # Giữ nhẹ tài nguyên nhưng tránh viewport/scale lạ dễ lộ automation.
-        opts["args"] = [
-            "--num-raster-threads=1",
-            "--js-flags=--optimize-for-size",
-            "--disable-smooth-scrolling",
-            "--mute-audio",
-        ]
-
     domains = () if test else ad_domains()
     if domains:
         # Network.setBlockedURLs covers resources, not top-level navigations.
         # Apply the deny list to direct hostname lookups too.
-        rules = ",".join(f"MAP {prefix}{domain} ~NOTFOUND"
-                         for domain in domains for prefix in ("", "*."))
-        opts.setdefault("args", []).append("--host-resolver-rules=" + rules)
+        rules = ",".join(
+            f"MAP {prefix}{domain} ~NOTFOUND"
+            for domain in domains
+            for prefix in ("", "*.")
+        )
+        opts["args"].append("--host-resolver-rules=" + rules)
 
     if test:
         opts["offline"] = True
@@ -782,6 +784,7 @@ async def launch(pw, cfg, folder, show=False, test=False):
             raise
 
     return ctx
+
 
 def check_location(page, job):
     if page.url.split("?")[0].split("#")[0].rstrip("/") != job["url"]:
