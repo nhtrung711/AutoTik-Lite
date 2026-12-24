@@ -1,4 +1,4 @@
-"""AutoTik Lite. Python 3.10+, Patchright (Playwright fork). Tối ưu cho VPS RAM thấp."""
+"""AutoTik Lite. Python 3.10+, Playwright. Không cần tiện ích trình duyệt."""
 import argparse
 import asyncio
 import hashlib
@@ -23,7 +23,7 @@ import monitoring
 import discord_notify
 import discord_channels
 from scripts.bundle import assemble
-from patchright.async_api import async_playwright, Error as BrowserError
+from playwright.async_api import async_playwright, Error as BrowserError
 
 ROOT = Path(__file__).resolve().parent
 SITES = ("tikfollowers.com", "tikfames.com")
@@ -74,13 +74,11 @@ def log(*items):
     if line is not None:
         print(datetime.now().strftime("%H:%M:%S"), line, flush=True)
 
-
 def _adblock_mode():
     mode = (os.getenv("AUTOTIK_ADBLOCK") or "safe").strip().lower()
     if mode in ("0", "off", "false", "no"):
         return "off"
     return "strict" if mode == "strict" else "safe"
-
 
 def ad_domains():
     mode = _adblock_mode()
@@ -96,6 +94,7 @@ async def filter_page(page, domains):
     await session.send("Network.enable")
     patterns = [{"urlPattern": f"*://{prefix}{domain}:*/*", "block": True}
                 for domain in domains for prefix in ("", "*.")]
+    # Older Edge versions only support the URL glob list.
     globs = [f"{scheme}://{prefix}{domain}{port}/*" for domain in domains
              for scheme in ("http", "https") for prefix in ("", "*.") for port in ("", ":*")]
     await session.send("Network.setBlockedURLs", {"urlPatterns": patterns, "urls": globs})
@@ -113,6 +112,7 @@ def blocked_domain(url, domains):
 
 
 async def check_popup(page, domains):
+    # Check again after awaiting opener: the popup may have navigated since then.
     if not blocked_domain(page.url, domains):
         return
     with suppress(BrowserError):
@@ -154,6 +154,7 @@ def telegram_enabled():
 
 
 def _tg_scope():
+    # Keep credentials out of the cooldown file and logs.
     token = os.getenv("TG_BOT_TOKEN", "").strip()
     chat = os.getenv("TG_CHAT_ID", "").strip()
     return hashlib.sha256(f"{token}\0{chat}".encode()).hexdigest()
@@ -164,6 +165,7 @@ def _tg_deadline(epoch):
 
 
 def _tg_restore(folder):
+    """Restore a wall-clock deadline once, then use monotonic time until exit."""
     global _tg_wait_file, _tg_blocked_until
     _tg_wait_file = folder / "tg_cooldown.json"
     _tg_blocked_until = 0.0
@@ -273,7 +275,6 @@ def _tg_call_sync(method, payload):
         log("[TG] Không gửi được:", type(exc).__name__)
         return "error", None
 
-
 def send_telegram_sync(message, silent=False):
     status, res = _tg_call_sync("sendMessage", {
         "text": f"[{_tg_service_name()}] {message}",
@@ -283,7 +284,6 @@ def send_telegram_sync(message, silent=False):
         return (res or {}).get("result", {}).get("message_id")
     return None
 
-
 def _progress_bar(metric):
     text = (metric or "").strip()
     match = re.search(r"(\d{1,3})%", text)
@@ -292,7 +292,6 @@ def _progress_bar(metric):
         filled = round(pct / 10)
         return f"[{'█' * filled}{'░' * (10 - filled)}] {pct}%"
     return text
-
 
 class TelegramDashboard:
     """One writer for Discord and its optional Telegram fallback."""
@@ -398,6 +397,7 @@ class TelegramDashboard:
                 rem = max(0, round(due - now_wall))
                 wait_str = f"{rem // 60}p{rem % 60:02d}s" if rem > 0 else "Sắp chạy"
                 if signature:
+                    # Notice a new due date, not every tick of the countdown.
                     wait_str = str(round(due)) if rem > 0 else "Sắp chạy"
                 normal_steps = ("Đợi chạy", "Chờ lượt tiếp theo", "Chờ lịch chung")
                 icon = "🕒" if step in normal_steps else "⚠️"
@@ -419,6 +419,7 @@ class TelegramDashboard:
         late = [key for key in monitor.stalled() if key not in monitor.notified]
         if not late:
             return
+        # The scheduler can advance while an alert is in flight.
         starts = {k: monitor.since[k] for k in late}
         message = (f"⚠️ Chưa có tiến triển mới ít nhất {monitor.threshold//60} phút"
                    + "\n" + "\n".join(late) + "\nKiểm tra Logs và Health trên Northflank.")
@@ -434,10 +435,12 @@ class TelegramDashboard:
             sent = await asyncio.to_thread(send_telegram_sync, message)
         if sent:
             monitor.notified.update(k for k in late if monitor.since[k] == starts[k])
+        # Leave the next dashboard edit to the rate-limited writer loop.
         self.ping()
         return True
 
     async def push(self, stopped=False):
+        """Return True to schedule a follow-up at the next allowed write."""
         self.wake.clear()
         now = time.monotonic()
         primary = self.discord and now >= self.discord.retry_at
@@ -485,7 +488,8 @@ class TelegramDashboard:
                 return
             self.msg_id = None
             self.last_signature = None
-            return True
+            return True  # Recreate only after the minimum gap.
+        # A stopped dashboard should only edit a known message, never create one.
         if stopped or self.stopping:
             return
         status, res = await asyncio.to_thread(_tg_call_sync, "sendMessage", {
@@ -500,6 +504,7 @@ class TelegramDashboard:
                 self.last_signature, self.last_sent = signature, now
 
     def delay(self, now):
+        # Events can shorten an idle interval when work starts, never bypass it.
         dc = self.discord
         if dc and now >= dc.retry_at:
             if self.stopping:
@@ -528,6 +533,7 @@ class TelegramDashboard:
     async def loop(self):
         if not self.telegram and not self.discord:
             return
+        # One writer owns alerts, edits, replacements and the final status.
         while True:
             self.wake.clear()
             now = time.monotonic()
@@ -543,7 +549,7 @@ class TelegramDashboard:
             self.was_active = bool(self.active)
             try:
                 if await self.push(stopped=final):
-                    self.last_check = None
+                    self.last_check = None  # Alert or deleted message. The write gap still applies.
             except Exception as exc:
                 log("[TG] Không cập nhật được bảng:", type(exc).__name__)
             if final:
@@ -563,9 +569,9 @@ def save(path, data):
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
     tmp.replace(path)
 
-
 @contextmanager
 def single_runner(folder):
+    # Khoá theo thư mục dữ liệu, tự nhả khi tiến trình thoát.
     with (folder / "run.lock").open("a+b") as lock:
         lock.seek(0)
         try:
@@ -579,17 +585,17 @@ def single_runner(folder):
             raise RuntimeError("Đã có bản khác chạy hoặc không khóa được thư mục data.") from exc
         yield
 
-
 def load_config():
     cfg = json.loads((ROOT / "config.json").read_text(encoding="utf-8-sig"))
     if not re.fullmatch(r"(?=.{1,24}$)(?=.*[a-z0-9_])[a-z0-9_.]*[a-z0-9_]", cfg["username"]):
         raise ValueError("Kiểm tra username, viết thường và bỏ dấu @.")
-    if not re.fullmatch(r"https://www\.tiktok\.com/@[a-zA-Z0-9_.]{1,24}/video/[0-9]{15,22}", cfg["video"]):
+    if not re.fullmatch(r"https://www\.tiktok\.com/@[a-zA-Z0-9_.]{1,24}/video/[0-9]{15,22}",cfg["video"]):
         raise ValueError("Cần link video TikTok đầy đủ, không kèm tham số.")
     if cfg["max_pages"] not in (1, 2) or cfg["browser"] not in ("chromium", "msedge"):
         raise ValueError("max_pages là 1 hoặc 2. browser là chromium hoặc msedge.")
     if not cfg["services"] or not cfg["sites"] or not set(cfg["services"]) <= PATHS.keys() or not set(cfg["sites"]) <= set(SITES):
         raise ValueError("Kiểm tra services và sites trong config.json.")
+    # Mỗi tiến trình có thể chỉ chạy một trong các website đã bật.
     site = (os.getenv("AUTOTIK_SITE") or "").strip().lower()
     if site:
         if site not in cfg["sites"]:
@@ -598,10 +604,13 @@ def load_config():
         cfg["sites"] = [site]
     return cfg
 
-
+# Chèn bộ đọc trong phạm vi của userscript, không gửi dữ liệu tới máy chủ khác.
 BRIDGE = r"""
+    // Chỉ ngừng hoạt ảnh CSS lặp vô hạn ở chế độ nền. Giữ nguyên
+    // chuyển cảnh hữu hạn, bộ đếm, hình ảnh và các điều khiển.
     let lastMotionStep;
     let popupInfo = null;
+    // Capture at detection time, before a transient dialog disappears.
     function capturePopupInfo(modal, pattern, text) {
         popupInfo = null;
         try {
@@ -653,35 +662,33 @@ BRIDGE = r"""
             history:saveNow?report.events.slice(-100):null};
     }});
 """
-
-
 def source(service, cfg):
     src = assemble(service)
     marker = "    if (document.body) start();"
-    if src.count(marker) != 1:
-        raise ValueError("Phiên bản script chưa tương thích: " + service)
+    if src.count(marker)!=1:
+        raise ValueError("Phiên bản script chưa tương thích: "+service)
     if service == "follow":
         old, new = "validName(prefs.user) ? prefs.user : DEFAULT_USER", json.dumps(cfg["username"])
     else:
-        old, new = "parseVideo(prefs.video) || parseVideo(DEFAULT_VIDEO)", "parseVideo(" + json.dumps(cfg["video"]) + ")"
-    if src.count(old) != 1:
-        raise ValueError("Không tìm thấy cấu hình trong " + service)
-    return src.replace(old, new).replace(marker, BRIDGE + marker)
-
+        old, new = "parseVideo(prefs.video) || parseVideo(DEFAULT_VIDEO)", "parseVideo("+json.dumps(cfg["video"])+")"
+    if src.count(old)!=1:
+        raise ValueError("Không tìm thấy cấu hình trong "+service)
+    return src.replace(old,new).replace(marker,BRIDGE+marker)
 
 def jobs(cfg, show=False):
-    result = []
+    result=[]
     for service in PATHS:
         if service not in cfg["services"]:
             continue
-        js = source(service, cfg)
-        target = cfg["username" if service == "follow" else "video"]
-        for i, host in enumerate(SITES):
+        js=source(service,cfg)
+        target=cfg["username" if service=="follow" else "video"]
+        for i,host in enumerate(SITES):
             if host not in cfg["sites"]:
                 continue
-            path = "/" + PATHS[service][i]
-            url = "https://" + host + path
-            run = """verificationState => {
+            path="/"+PATHS[service][i]
+            url="https://"+host+path
+            # Kiểm tra lại trong chính document trước khi thực thi, cả sau chuyển hướng.
+            run="""verificationState => {
                 if (location.origin !== %s || location.pathname.replace(/[/]$/, '') !== %s ||
                     document.readyState === 'loading' || !document.body) return null;
                 if (!window.__autotikLiteRead) {
@@ -689,103 +696,58 @@ def jobs(cfg, show=False):
                     %s
                 }
                 return window.__autotikLiteRead?.(false, verificationState);
-            }""" % (json.dumps("https://" + host), json.dumps(path), json.dumps(not show), js)
-            result.append(dict(key=host + "/" + service, host=host, service=service, target=target, url=url, run=run))
+            }""" % (json.dumps("https://"+host),json.dumps(path),json.dumps(not show),js)
+            result.append(dict(key=host+"/"+service,host=host,service=service,target=target,url=url,run=run))
     return result
 
-
 def eligible(queue, data, busy, maximum, now):
-    choices = []
+    choices=[]
     for job in queue:
-        key = job["key"]
-        entry = data[key]
-        if job["host"] not in busy and entry["due"] <= now and not entry.get("paused"):
+        key=job["key"]
+        entry=data[key]
+        if job["host"] not in busy and entry["due"]<=now and not entry.get("paused"):
             choices.append(job)
-    choices.sort(key=lambda job: data[job["key"]]["due"])
-    chosen = []
-    used = set(busy)
+    choices.sort(key=lambda job:data[job["key"]]["due"])
+    chosen=[]
+    used=set(busy)
     for job in choices:
-        if len(used) >= maximum:
+        if len(used)>=maximum:
             break
         if job["host"] not in used:
             used.add(job["host"])
             chosen.append(job)
     return chosen
 
-
 async def launch(pw, cfg, folder, show=False, test=False):
-    is_linux = sys.platform.startswith("linux")
-    force_headless = (os.getenv("AUTOTIK_HEADLESS", "").strip() == "1")
-
-    # Linux mặc định chạy headed qua Xvfb (tốt hơn cho Cloudflare).
-    # Nếu RAM/CPU quá tải, đặt biến môi trường AUTOTIK_HEADLESS=1 để chạy headless.
-    headless = test or force_headless or (not show and not is_linux)
-
-    opts = {
-        "headless": headless,
-        "accept_downloads": False,
-        "service_workers": "block",
-        "viewport": {"width": 1280, "height": 800},
-        "locale": "en-US",
-        "timezone_id": "Asia/Ho_Chi_Minh",
-        "args": [
-            # Container / VPS
-            "--no-sandbox",
-            "--disable-dev-shm-usage",
-            "--no-zygote",
-            # Giảm CPU/RAM khi không có GPU
-            "--disable-gpu",
-            "--disable-software-rasterizer",
-            "--disable-3d-apis",
-            "--disable-webgl",
-            # Giới hạn process & heap V8
-            "--renderer-process-limit=2",
-            "--js-flags=--max-old-space-size=384",
-            # Tiết kiệm tài nguyên phụ
-            "--mute-audio",
-            "--disable-audio-output",
-            "--disable-extensions",
-            "--disable-background-networking",
-            "--disable-smooth-scrolling",
-            "--num-raster-threads=1",
-            # Tắt ảnh & web font ngay trong Blink (nhẹ hơn page.route rất nhiều)
-            "--blink-settings=imagesEnabled=false",
-            "--disable-remote-fonts",
-        ],
-    }
-
-    if cfg["browser"] == "msedge":
-        opts["channel"] = "msedge"
-
+    opts = {"headless": not show, "accept_downloads":False, "service_workers":"block",
+            "viewport":{"width":1280,"height":800}, "locale":"en-US", "timezone_id":"Asia/Ho_Chi_Minh"}
+    if cfg["browser"]=="msedge":
+        opts["channel"]="msedge"
+    if not show:
+        # Giữ bố cục desktop, giảm số pixel cần vẽ và số luồng đồ họa.
+        opts.update(viewport={"width":1024,"height":640}, device_scale_factor=0.65,
+                    reduced_motion="reduce",
+                    args=["--num-raster-threads=1", "--js-flags=--optimize-for-size",
+                          "--disable-smooth-scrolling", "--mute-audio", "--disable-gpu"])
     domains = () if test else ad_domains()
     if domains:
-        rules = ",".join(
-            f"MAP {prefix}{domain} ~NOTFOUND"
-            for domain in domains
-            for prefix in ("", "*.")
-        )
-        opts["args"].append("--host-resolver-rules=" + rules)
-
+        # Network.setBlockedURLs covers resources, not top-level navigations.
+        # Apply the deny list to direct hostname lookups too.
+        rules = ",".join(f"MAP {prefix}{domain} ~NOTFOUND"
+                         for domain in domains for prefix in ("", "*."))
+        opts.setdefault("args", []).append("--host-resolver-rules=" + rules)
     if test:
-        opts["offline"] = True
-
-    ctx = await pw.chromium.launch_persistent_context(str(folder / "browser"), **opts)
-
+        opts["offline"]=True
+    ctx=await pw.chromium.launch_persistent_context(str(folder/"browser"), **opts)
     if test:
-        test_urls = {j["url"] for j in jobs(cfg)}
-
+        test_urls={j["url"] for j in jobs(cfg)}
         async def mock(route):
-            req = route.request
-            if req.resource_type == "document" and req.url in test_urls:
-                await route.fulfill(
-                    status=200,
-                    content_type="text/html; charset=utf-8",
-                    body="<html><body><main>Give it a few minutes. Your next free turn in 12:54</main></body></html>",
-                )
+            req=route.request
+            if req.resource_type=="document" and req.url in test_urls:
+                await route.fulfill(status=200,content_type="text/html; charset=utf-8",body="<html><body><main>Give it a few minutes. Your next free turn in 12:54</main></body></html>")
             else:
                 await route.abort()
-
-        await ctx.route("**/*", mock)
+        await ctx.route("**/*",mock)
     elif domains:
         watch_popups(ctx, domains)
         try:
@@ -794,9 +756,7 @@ async def launch(pw, cfg, folder, show=False, test=False):
         except BrowserError:
             await ctx.close()
             raise
-
     return ctx
-
 
 def check_location(page, job):
     if page.url.split("?")[0].split("#")[0].rstrip("/") != job["url"]:
@@ -804,6 +764,7 @@ def check_location(page, job):
 
 
 async def cloudflare_state(page):
+    """Observe only user-visible Cloudflare UI. Never click or read challenge responses."""
     frames = getattr(page, "frames", ())
     if not isinstance(frames, (list, tuple)):
         return ""
@@ -842,11 +803,13 @@ async def cloudflare_state(page):
     try:
         return await asyncio.wait_for(inspect(), 2)
     except (BrowserError, asyncio.TimeoutError):
+        # A frame can be replaced while we read it. An unreadable frame never means success.
         return "waiting"
 
 
 async def read(page, job, final=False):
     check_location(page, job)
+    # set_default_timeout không giới hạn evaluate khi luồng JS bị treo.
     state = "" if final else await cloudflare_state(page)
     expr = "state => window.__autotikLiteRead?.(" + ("true" if final else "false") + ", state)"
     status = await asyncio.wait_for(page.evaluate(expr, state), 5 if final else READ_LIMIT)
@@ -861,6 +824,8 @@ def set_due(entry, due):
 
 
 def observe(item, entry, status, now, wall):
+    """Lưu giờ hẹn ngay khi thấy đồng hồ. Chỉ script có thể xác nhận biên nhận."""
+    # Do not renew the idle timeout when the same steps repeat after a reload.
     step = status["step"]
     seen = item.setdefault("milestones", {})
     pct = re.search(r"(?<!\d)(\d{1,3})%", status.get("metric") or "")
@@ -880,6 +845,7 @@ def observe(item, entry, status, now, wall):
         item["last_reloads"] = reloads
         if reloads > previous:
             item["turn_reloads"] = item.get("turn_reloads", 0) + reloads - previous
+    # Count time spent choosing across reloads, without counting scan time.
     if item.get("choosing"):
         item["choose_time"] = item.get("choose_time", 0) + now - item["observed"]
     item["observed"] = now
@@ -893,6 +859,7 @@ def observe(item, entry, status, now, wall):
     if type(sec) is int and 0 < sec <= MAX_WAIT_SECONDS:
         if "wait" not in item:
             item["wait"] = now
+        # Đồng hồ có thể biến mất khi trang chuyển cảnh hoặc tải lại.
         item["due"] = max(item.get("due", 0), wall + sec + 2)
     set_due(entry, item.get("due", 0))
     key = (status.get("paused"), status["step"], status["ok"], status["errors"], status.get("reloads"), "wait" in item)
@@ -908,6 +875,7 @@ def expired(item, now, test):
 
 
 def report_popup(folder, job, popup, after_ok=False):
+    """Log only fixed labels and known phrases. Keep the excerpt in a bounded local file."""
     if not isinstance(popup, dict):
         log(job["key"], "[POPUP]", "Sau xác nhận · Không có chi tiết" if after_ok else "Không có chi tiết")
         return
@@ -1014,6 +982,7 @@ async def watch(item, entry, save_state, show, test):
             if not show and status["step"] == "Tìm kiếm quá hạn":
                 return "Tìm kiếm quá 45s, nhường lượt"
             if not show and status["step"] == "Xác minh / Popup":
+                # Only an explicit verification request warrants a longer wait.
                 popup = status.get("popup")
                 if (isinstance(popup, dict) and popup.get("securityRequired") is True
                         and not item.get("confirmed") and "due" not in item):
@@ -1104,6 +1073,7 @@ class ScheduleError(Exception):
 
 
 async def coordinated_job(schedule, lease, job, page, entry, folder, save_state, show, dashboard=None, monitor=None):
+    # If the runner is cancelled, leave the reservation to expire on Redis.
     async def protect(seconds):
         try:
             await schedule.protect(lease, max(15, seconds))
@@ -1219,6 +1189,7 @@ async def run(pw, cfg, folder, show=False, test=False, schedule=None, heartbeat=
                 return
             pending = [data[j["key"]]["due"] for j in queue if not data[j["key"]].get("paused")]
             if not pending:
+                # Stay stopped under Docker restart: unless-stopped.
                 await asyncio.sleep(2)
                 continue
             await asyncio.sleep(max(0, min(5, min(pending) - time.time())))
@@ -1248,7 +1219,7 @@ async def main(args):
         log("[Discord] Kênh chính · Telegram dự phòng", "bật" if telegram_enabled() else "tắt")
     if not args.test and telegram_enabled():
         _tg_restore(ROOT / "data")
-    cfg = load_config()
+    cfg=load_config()
     if sys.platform == "linux" and not args.test:
         loop = asyncio.get_running_loop()
         loop.add_signal_handler(signal.SIGTERM, asyncio.current_task().cancel)
@@ -1261,37 +1232,37 @@ async def run_app(args, cfg):
     async with async_playwright() as pw:
         if args.test:
             with tempfile.TemporaryDirectory() as folder:
-                await run(pw, cfg, Path(folder), test=True)
+                await run(pw,cfg,Path(folder),test=True)
             return
-        folder = ROOT / "data"
+        folder=ROOT/"data"
         folder.mkdir(exist_ok=True)
         with single_runner(folder):
-            (folder / "STOP").unlink(missing_ok=True)
-            log("AutoTik Lite · tối đa", cfg["max_pages"], "trang · Ctrl+C để dừng")
+            (folder/"STOP").unlink(missing_ok=True)
+            log("AutoTik Lite · tối đa",cfg["max_pages"],"trang · Ctrl+C để dừng")
             async with connect(os.getenv("AUTOTIK_REDIS_URL")) as schedule:
                 log("Lịch chung Redis" if schedule else "Lịch cục bộ, không đồng bộ giữa các máy")
                 heartbeat = Heartbeat(log) if os.getenv("AUTOTIK_HEARTBEAT") == "1" else None
                 await run(pw, cfg, folder, args.show, schedule=schedule, heartbeat=heartbeat, discord=args.discord)
 
-
-if __name__ == "__main__":
-    if hasattr(sys.stdout, "reconfigure"):
-        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--test", action="store_true", help="Kiểm tra bằng trang giả lập ngoại tuyến")
-    parser.add_argument("--show", action="store_true", help="Hiện trình duyệt khi đến lịch chạy")
-    args = parser.parse_args()
+if __name__=="__main__":
+    if hasattr(sys.stdout,"reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8",errors="replace")
+    parser=argparse.ArgumentParser()
+    parser.add_argument("--test",action="store_true",help="Kiểm tra bằng trang giả lập ngoại tuyến")
+    parser.add_argument("--show",action="store_true",help="Hiện trình duyệt khi đến lịch chạy")
+    args=parser.parse_args()
     try:
         asyncio.run(main(args))
     except (KeyboardInterrupt, asyncio.CancelledError):
         log("Đã dừng")
-    except (BrowserError, ValueError, OSError, RuntimeError, KeyError, ScheduleError) as err:
-        log("Không thể chạy:", err)
+    except (BrowserError,ValueError,OSError,RuntimeError,KeyError,ScheduleError) as err:
+        log("Không thể chạy:",err)
         message = f"❌ Tool dừng do lỗi: {type(err).__name__}. Xem log dịch vụ."
         hook = args.discord and args.discord.channels.get("alerts", args.discord)
         sent = not args.test and hook and hook.send(
             f"[{_tg_service_name()}] {message}", 0xED4245, alert=True)
         if not args.test and not sent and telegram_enabled() and time.monotonic() >= _tg_blocked_until:
+            # The async writer has exited. Preserve the gap after its final edit.
             time.sleep(max(0, _tg_next_write - time.monotonic()))
             send_telegram_sync(message)
         sys.exit(1)
