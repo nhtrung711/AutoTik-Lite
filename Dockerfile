@@ -5,11 +5,16 @@ WORKDIR /app
 ENV PLAYWRIGHT_BROWSERS_PATH=/opt/pw \
     TZ=Asia/Ho_Chi_Minh \
     PYTHONUNBUFFERED=1 \
-    PYTHONDONTWRITEBYTECODE=1
+    PYTHONDONTWRITEBYTECODE=1 \
+    DISPLAY=:99
 
 RUN apt-get update && \
-    apt-get install -y --no-install-recommends libatomic1 && \
-    rm -rf /var/lib/apt/lists/*
+    apt-get install -y --no-install-recommends \
+        libatomic1 \
+        chromium \
+        chromium-driver \
+        xvfb \
+    && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt .
 
@@ -23,7 +28,8 @@ RUN useradd --create-home --uid 10001 runner && \
 COPY main.py discord_notify.py discord_channels.py coordinator.py heartbeat.py monitoring.py config.json ./
 COPY scripts ./scripts
 
-RUN chmod 755 scripts && chmod 644 main.py discord_notify.py discord_channels.py coordinator.py heartbeat.py monitoring.py config.json scripts/*.js scripts/bundle.py
+RUN chmod 755 scripts && \
+    chmod 644 main.py discord_notify.py discord_channels.py coordinator.py heartbeat.py monitoring.py config.json scripts/*.js scripts/bundle.py
 
 USER runner
 
@@ -31,4 +37,4 @@ RUN python main.py --test
 
 ENV AUTOTIK_HEARTBEAT=1
 
-CMD ["python", "main.py"]
+CMD ["xvfb-run", "-a", "python", "main.py"]
