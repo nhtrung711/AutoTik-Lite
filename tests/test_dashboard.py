@@ -28,8 +28,10 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
         self.folder = Path(tmp.name)
         self.jobs = [{"key": "site/views", "service": "views"}]
         self.data = {"site/views": {"due": 0, "ok": 3}}
-        main._tg_blocked_until = 0
-        self.addCleanup(setattr, main, "_tg_blocked_until", 0)
+        rate = patch.multiple(main, _tg_blocked_until=0, _tg_next_write=0, _tg_wait_file=None)
+        rate.start()
+        self.addCleanup(rate.stop)
+        main._tg_restore(self.folder)
 
     def board(self):
         return main.TelegramDashboard(self.folder, ["site"], self.jobs, self.data)
@@ -77,6 +79,8 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(board.msg_id, 7)
             await board.push()
             board.start_job("site/views", self.data["site/views"])
+            self.assertTrue(await board.push())
+            self.assertIsNone(board.msg_id)
             await board.push()
             self.assertEqual(self.board().msg_id, 8)
             self.assertEqual([c.args[0] for c in api.call_args_list],
@@ -122,7 +126,10 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(api.call_count, 2)
             self.assertEqual(api.call_args.args[0], "editMessageText")
 
-    def test_telegram_errors_and_rate_limit(self):
+    @patch.object(main, "time")
+    def test_telegram_errors_and_rate_limit(self, clock):
+        clock.monotonic.side_effect = [100, 115, 130, 130, 131]
+        clock.time.return_value = 1700000000
         def error(code, message, retry=10):
             body = json.dumps({"description":message,"parameters":{"retry_after":retry}}).encode()
             return urllib.error.HTTPError("https://localhost", code, "", {}, io.BytesIO(body))

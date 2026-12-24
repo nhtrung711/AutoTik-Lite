@@ -1,7 +1,9 @@
 """AutoTik Lite. Python 3.10+, Playwright. Không cần tiện ích trình duyệt."""
 import argparse
 import asyncio
+import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -36,12 +38,14 @@ READ_LIMIT = 15
 MAX_WAIT_SECONDS = 24 * 3600
 CHOOSE_LIMIT = 120
 FIELDS = ("step", "metric", "ok", "errors", "last", "alert", "info", "reloads")
-TG_ACTIVE_INTERVAL = 5.0
-TG_IDLE_INTERVAL = 30.0
-TG_MIN_GAP = 2.0
+TG_ACTIVE_INTERVAL = 30.0
+TG_IDLE_INTERVAL = 120.0
+TG_MIN_GAP = 15.0
 TG_HEARTBEAT = 300.0
-TG_STOP_TIMEOUT = 14.0
+TG_STOP_TIMEOUT = TG_MIN_GAP + 8.0
 _tg_blocked_until = 0.0
+_tg_next_write = 0.0
+_tg_wait_file = None
 
 AD_DOMAINS_SAFE = (
     "popads.net", "popcash.net", "propellerads.com", "monetag.com",
@@ -143,12 +147,88 @@ def telegram_enabled():
     return False
 
 
-def _tg_call_sync(method, payload):
+def _tg_scope():
+    # Keep credentials out of the cooldown file and logs.
+    token = os.getenv("TG_BOT_TOKEN", "").strip()
+    chat = os.getenv("TG_CHAT_ID", "").strip()
+    return hashlib.sha256(f"{token}\0{chat}".encode()).hexdigest()
+
+
+def _tg_deadline(epoch):
+    return datetime.fromtimestamp(epoch).astimezone().isoformat(timespec="seconds")
+
+
+def _tg_restore(folder):
+    """Restore a wall-clock deadline once, then use monotonic time until exit."""
+    global _tg_wait_file, _tg_blocked_until
+    _tg_wait_file = folder / "tg_cooldown.json"
+    _tg_blocked_until = 0.0
+    try:
+        state = json.loads(_tg_wait_file.read_text(encoding="utf8"))
+        if not isinstance(state, dict):
+            raise ValueError
+        if state["scope"] != _tg_scope():
+            return
+        until = state["until"]
+        if type(until) not in (float, int) or not math.isfinite(until) or until <= 0:
+            raise ValueError
+        stamp = _tg_deadline(until)
+    except FileNotFoundError:
+        return
+    except (OSError, KeyError, TypeError, ValueError, OverflowError) as exc:
+        log("[TG] Không đọc được tg_cooldown.json", type(exc).__name__)
+        return
+    remaining = max(0, until - time.time())
+    _tg_blocked_until = time.monotonic() + remaining
+    log("[TG] Khôi phục mốc chờ HTTP 429", stamp, "· còn", math.ceil(remaining), "giây")
+
+
+def _tg_defer(method, body):
     global _tg_blocked_until
+    try:
+        retry = int(json.loads(body)["parameters"]["retry_after"])
+        if retry < 1:
+            raise ValueError
+        until = time.time() + retry + 1
+        stamp = _tg_deadline(until)
+    except (KeyError, TypeError, ValueError, OverflowError, OSError):
+        retry = 60
+        until = time.time() + retry + 1
+        stamp = _tg_deadline(until)
+    _tg_blocked_until = time.monotonic() + retry + 1
+    log("[TG] HTTP 429", method, "· chờ", retry + 1, "giây · thử lại từ", stamp)
+    if _tg_wait_file is not None:
+        try:
+            save(_tg_wait_file, {"scope": _tg_scope(), "until": until})
+        except OSError as exc:
+            log("[TG] Không lưu được tg_cooldown.json, vẫn chờ trong RAM", type(exc).__name__)
+
+
+def _tg_recovered(method):
+    global _tg_blocked_until
+    if not _tg_blocked_until:
+        return
+    _tg_blocked_until = 0.0
+    log("[TG] Đã phục hồi sau HTTP 429 ·", method)
+    if _tg_wait_file is not None:
+        try:
+            _tg_wait_file.unlink(missing_ok=True)
+        except OSError as exc:
+            log("[TG] Không xóa được tg_cooldown.json", type(exc).__name__)
+
+
+def _tg_call_sync(method, payload):
+    global _tg_next_write
     token = (os.getenv("TG_BOT_TOKEN") or "").strip()
     chat_id = (os.getenv("TG_CHAT_ID") or "").strip()
-    if not token or not chat_id or time.monotonic() < _tg_blocked_until:
+    now = time.monotonic()
+    if not token or not chat_id or now < _tg_blocked_until:
         return "skip", None
+    writing = method in ("sendMessage", "editMessageText")
+    if writing:
+        if now < _tg_next_write:
+            return "skip", None
+        _tg_next_write = now + TG_MIN_GAP
     body = dict(payload, chat_id=chat_id)
     url = f"https://api.telegram.org/bot{token}/{method}"
     req = urllib.request.Request(
@@ -159,7 +239,13 @@ def _tg_call_sync(method, payload):
     )
     try:
         with urllib.request.urlopen(req, timeout=6) as resp:
-            return "ok", json.loads(resp.read().decode("utf-8"))
+            result = json.loads(resp.read().decode("utf-8"))
+            if not result.get("ok"):
+                log("[TG] Telegram từ chối", method)
+                return "error", None
+            if writing:
+                _tg_recovered(method)
+            return "ok", result
     except urllib.error.HTTPError as exc:
         err_body = ""
         try:
@@ -168,14 +254,10 @@ def _tg_call_sync(method, payload):
             pass
         low = err_body.lower()
         if exc.code == 429:
-            try:
-                retry = json.loads(err_body).get("parameters", {}).get("retry_after", 5)
-                retry = int(retry)
-            except (ValueError, TypeError, AttributeError, OverflowError):
-                retry = 5
-            _tg_blocked_until = time.monotonic() + max(1, retry) + 1
+            _tg_defer(method, err_body)
             return "retry", None
         if exc.code == 400 and "message is not modified" in low:
+            _tg_recovered(method)
             return "unchanged", None
         if exc.code == 400 and any(k in low for k in (
             "message to edit not found", "message_id_invalid", "message can't be edited"
@@ -217,8 +299,9 @@ class TelegramDashboard:
         self.active = set()
         self.chat_id = (os.getenv("TG_CHAT_ID") or "").strip()
         self.msg_id = self._load_msg_id()
-        self.last_text = None
-        self.last_attempt = 0.0
+        self.last_signature = None
+        self.last_check = None
+        self.was_active = False
         self.last_sent = 0.0
         self.stopping = False
         self.wake = asyncio.Event()
@@ -253,7 +336,7 @@ class TelegramDashboard:
     def ping(self):
         self.wake.set()
 
-    def render(self, stopped=False):
+    def render(self, stopped=False, *, signature=False):
         name = _tg_service_name()
         sites_str = ", ".join(self.sites)
         title = f"📊 [{name}]" if name == sites_str else f"📊 [{name}] · {sites_str}"
@@ -271,7 +354,9 @@ class TelegramDashboard:
 
         lines = [title, summary]
         if self.monitor:
-            lines.extend([self.monitor.resources.sample(), self.monitor.daily.summary()])
+            if not signature:
+                lines.append(self.monitor.resources.sample())
+            lines.append(self.monitor.daily.summary())
             late = self.monitor.stalled()
             if late and not stopped:
                 lines.append("⚠️ Chậm tiến độ · " + ", ".join(late))
@@ -301,6 +386,9 @@ class TelegramDashboard:
                 due = entry.get("due") or 0
                 rem = max(0, round(due - now_wall))
                 wait_str = f"{rem // 60}p{rem % 60:02d}s" if rem > 0 else "Sắp chạy"
+                if signature:
+                    # Notice a new due date, not every tick of the countdown.
+                    wait_str = str(round(due)) if rem > 0 else "Sắp chạy"
                 normal_steps = ("Đợi chạy", "Chờ lượt tiếp theo", "Chờ lịch chung")
                 icon = "🕒" if step in normal_steps else "⚠️"
                 lines.append(f"{icon} {label} · {step[:45]} ({wait_str})")
@@ -325,32 +413,36 @@ class TelegramDashboard:
         if await asyncio.to_thread(send_telegram_sync, message):
             monitor.notified.update(k for k in late if monitor.since[k] == starts[k])
         # Leave the next dashboard edit to the rate-limited writer loop.
-        self.last_attempt = time.monotonic()
         self.ping()
         return True
 
     async def push(self, stopped=False):
+        """Return True to schedule a follow-up at the next allowed write."""
         self.wake.clear()
         if not os.getenv("TG_BOT_TOKEN", "").strip() or not self.chat_id:
             return
         now = time.monotonic()
-        self.last_attempt = now
-        if not stopped and (self.stopping or await self.notify_stalls(now)):
+        if now < max(_tg_blocked_until, _tg_next_write) or (self.stopping and not stopped):
             return
-        content = self.render(stopped=stopped)
-        if content == self.last_text and now - self.last_sent < TG_HEARTBEAT:
+        if not stopped and not _tg_blocked_until and await self.notify_stalls(now):
+            return True
+        signature = self.render(stopped=stopped, signature=True)
+        if (not _tg_blocked_until and signature == self.last_signature
+                and now - self.last_sent < TG_HEARTBEAT):
             return
-        text = content + "\n\nCập nhật: " + datetime.now().strftime("%H:%M:%S")
+        text = self.render(stopped=stopped) + "\n\nCập nhật: " + datetime.now().strftime("%H:%M:%S")
         if self.msg_id is not None:
             status, _ = await asyncio.to_thread(_tg_call_sync, "editMessageText", {
                 "message_id": self.msg_id, "text": text,
             })
             if status in ("ok", "unchanged"):
-                self.last_text, self.last_sent = content, now
+                self.last_signature, self.last_sent = signature, now
                 return
             if status != "missing":
                 return
             self.msg_id = None
+            self.last_signature = None
+            return True  # Recreate only after the minimum gap.
         # A stopped dashboard should only edit a known message, never create one.
         if stopped or self.stopping:
             return
@@ -362,30 +454,47 @@ class TelegramDashboard:
             if isinstance(mid, int):
                 self.msg_id = mid
                 self._save_msg_id()
-                self.last_text, self.last_sent = content, now
+                self.last_signature, self.last_sent = signature, now
+
+    def delay(self, now):
+        # Events can shorten an idle interval when work starts, never bypass it.
+        if self.stopping:
+            if self.msg_id is None or now < _tg_blocked_until:
+                return 0
+            return max(0, _tg_next_write - now)
+        deadline = max(_tg_blocked_until, _tg_next_write)
+        if self.last_check is not None and self.last_check >= _tg_blocked_until:
+            interval = TG_ACTIVE_INTERVAL if self.active or self.was_active else TG_IDLE_INTERVAL
+            refresh = self.last_check + interval
+            if self.last_signature is not None and self.last_check < self.last_sent + TG_HEARTBEAT:
+                refresh = min(refresh, self.last_sent + TG_HEARTBEAT)
+            deadline = max(deadline, refresh)
+        return max(0, deadline - now)
 
     async def loop(self):
         if not self.chat_id or not os.getenv("TG_BOT_TOKEN", "").strip():
             return
-        # One writer owns all sends, including the final edit during shutdown.
+        # One writer owns alerts, edits, replacements and the final status.
         while True:
+            self.wake.clear()
+            now = time.monotonic()
+            delay = self.delay(now)
+            if delay > 0:
+                try:
+                    await asyncio.wait_for(self.wake.wait(), timeout=delay)
+                except asyncio.TimeoutError:
+                    pass
+                continue
             final = self.stopping
+            self.last_check = now
+            self.was_active = bool(self.active)
             try:
-                await self.push(stopped=final)
+                if await self.push(stopped=final):
+                    self.last_check = None  # Alert or deleted message. The write gap still applies.
             except Exception as exc:
                 log("[TG] Không cập nhật được bảng:", type(exc).__name__)
             if final:
                 return
-            if self.stopping:
-                continue
-            interval = TG_ACTIVE_INTERVAL if self.active else TG_IDLE_INTERVAL
-            try:
-                await asyncio.wait_for(self.wake.wait(), timeout=interval)
-            except asyncio.TimeoutError:
-                pass
-            gap = TG_MIN_GAP - (time.monotonic() - self.last_attempt)
-            if gap > 0 and not self.stopping:
-                await asyncio.sleep(gap)
 
     async def shutdown(self, task):
         self.stopping = True
@@ -942,6 +1051,8 @@ async def run(pw, cfg, folder, show=False, test=False, schedule=None, heartbeat=
 
 
 async def main(args):
+    if not args.test and os.getenv("TG_BOT_TOKEN", "").strip() and os.getenv("TG_CHAT_ID", "").strip():
+        _tg_restore(ROOT / "data")
     cfg=load_config()
     if sys.platform == "linux" and not args.test:
         loop = asyncio.get_running_loop()
@@ -980,6 +1091,8 @@ if __name__=="__main__":
         log("Đã dừng")
     except (BrowserError,ValueError,OSError,RuntimeError,KeyError,ScheduleError) as err:
         log("Không thể chạy:",err)
-        if not args.test and telegram_enabled():
+        if not args.test and telegram_enabled() and time.monotonic() >= _tg_blocked_until:
+            # The async writer has exited. Preserve the gap after its final edit.
+            time.sleep(max(0, _tg_next_write - time.monotonic()))
             send_telegram_sync(f"❌ Tool dừng do lỗi: {type(err).__name__}. Xem log dịch vụ.")
         sys.exit(1)

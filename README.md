@@ -14,7 +14,7 @@ Phương án vận hành chính sử dụng hai dịch vụ nền `autotik-lite`
 
 - Dùng [Dockerfile](./Dockerfile) ở thư mục gốc. Bản dựng tự cài Chromium và chạy kiểm thử mô phỏng. Lệnh khởi động mặc định là `python main.py`. Ứng dụng không mở cổng HTTP.
 - Với gói **0.2 vCPU / 512 MB RAM**, bắt đầu với `1` instance cho mỗi dịch vụ và `max_pages = 1`. Theo dõi mức RAM thực tế khi Chromium mở trang.
-- Để giữ lịch cục bộ, thống kê và ID tin nhắn Telegram qua các lần triển khai, gắn vùng lưu trữ riêng cho từng dịch vụ tại `/app/data` (cho phép UID `10001` ghi dữ liệu). Volume của Docker Compose không tự áp dụng trên Northflank.
+- Để giữ lịch cục bộ, thống kê, thời hạn chờ HTTP 429 và ID tin nhắn Telegram qua các lần triển khai, gắn vùng lưu trữ riêng cho từng dịch vụ tại `/app/data` (cho phép UID `10001` ghi dữ liệu). Volume của Docker Compose không tự áp dụng trên Northflank.
 - Sau khi thay đổi biến môi trường, triển khai lại dịch vụ tương ứng và kiểm tra dòng `Website` trong log. Nếu sửa cấu hình đóng gói trong image, cần build lại.
 
 ### Chia tác vụ theo tên miền
@@ -103,10 +103,26 @@ Popup chặn 2 · Sau OK 3 · Restart 0
 
 ### Nhịp cập nhật và khởi động lại
 
-- Bảng kiểm tra trạng thái mỗi 5 giây khi đang chạy và 30 giây khi chờ lịch. Sự kiện mới có thể đánh thức bảng sớm hơn. Khi nội dung giữ nguyên, bảng chỉ cập nhật lại sau khoảng 5 phút. Thời gian đếm ngược vẫn có thể thay đổi trong lúc chờ.
-- Khi Telegram trả HTTP 429, ứng dụng tôn trọng `retry_after`. Bảng được gửi im lặng. Nếu ứng dụng phải thoát vì lỗi đã xử lý, bot có thể gửi cảnh báo riêng.
-- Mỗi dịch vụ cần thư mục `/app/data` riêng và bền vững để dùng lại `tg_dashboard.json`. Khi mất tệp, đổi chat hoặc xóa tin, phiên sau có thể tạo bảng mới. Log `Không lưu được ID` cho biết cần kiểm tra quyền ghi.
-- Khi dừng bình thường, ứng dụng dành tối đa 14 giây để hoàn tất lần gửi đang chạy và cập nhật trạng thái dừng trên tin đã biết. Không tạo bảng mới chỉ để báo dừng. Nếu tiến trình bị buộc tắt hoặc Telegram mất kết nối, tin cuối có thể cũ. Kiểm tra thời điểm cập nhật trước khi kết luận dịch vụ đang chạy.
+| Tình huống | Cách cập nhật bảng |
+| --- | --- |
+| Có tác vụ đang chạy hoặc vừa kết thúc | Kiểm tra sau 30 giây. Gộp các thay đổi tiến độ trong khoảng đó. |
+| Tất cả tác vụ đang chờ | Kiểm tra sau 120 giây. Nếu có tác vụ bắt đầu, chuyển về nhịp 30 giây. |
+| Chỉ thay đổi thời gian còn lại, CPU, RAM hoặc uptime | Làm mới sau khoảng 5 phút kể từ lần gửi thành công. Đồng hồ trên bảng tính tại dòng **Cập nhật**. |
+| Gửi hoặc sửa tin nhắn | Hai lần gọi cách nhau ít nhất 15 giây trong mỗi tiến trình, kể cả cảnh báo và tạo lại bảng đã xóa. |
+
+- Mỗi dịch vụ có một vòng cập nhật riêng. Hai dịch vụ dùng cùng bot và chat có thể cùng bị Telegram giới hạn. Mốc 15 giây áp dụng riêng cho từng tiến trình. Redis điều phối tác vụ, hai tiến trình vẫn quản lý lịch Telegram riêng.
+- Bảng được gửi im lặng. Khi ứng dụng phải thoát vì lỗi đã xử lý, bot có thể gửi cảnh báo riêng. Khi dừng bình thường, ứng dụng dành tối đa 23 giây để hoàn tất lần gửi đang chạy và sửa tin đã biết thành **Đã dừng**. Nếu đang bị giới hạn, ứng dụng bỏ qua lần sửa cuối và thoát. Không tạo bảng mới chỉ để báo dừng.
+- Tệp `tg_dashboard.json` giữ ID tin nhắn. Nếu mất tệp, đổi chat hoặc xóa tin, bot có thể tạo bảng mới. Log `Không lưu được ID` cho biết cần kiểm tra quyền ghi.
+
+### Khi Telegram báo HTTP 429
+
+1. Mở **Logs** trên từng dịch vụ, chọn đúng pod đang chạy và lọc `[TG]`. Dòng `HTTP 429` ghi tên lệnh, số giây chờ và thời điểm được thử lại kèm múi giờ. Ví dụ, nếu Telegram trả về `retry_after=36489`, ứng dụng chờ 36.490 giây, gồm một giây dự phòng. Nếu phản hồi thiếu thời hạn hợp lệ, ứng dụng chờ 61 giây.
+2. Giữ dịch vụ chạy. Trong thời gian chờ, ứng dụng ngừng gửi và sửa tin nhắn, kể cả cảnh báo. Sáu tác vụ và Liveness Check vẫn hoạt động theo lịch riêng. Không cần gửi tin thử hoặc khởi động lại để kiểm tra giới hạn.
+3. Hết hạn, bot tự thử gửi trạng thái mới nhất hoặc sửa bảng đã có. Nếu lại gặp 429, bot lưu thời hạn mới. Chỉ khi Telegram chấp nhận cập nhật hoặc xác nhận nội dung đã trùng, log mới hiện `[TG] Đã phục hồi sau HTTP 429` và ứng dụng xóa tệp chờ.
+
+Mỗi dịch vụ lưu thời hạn trong `/app/data/tg_cooldown.json` cùng mã băm nhận diện cặp bot và chat. Tệp không chứa token hoặc ID chat dạng rõ. Khi khởi động lại với cùng cấu hình, log `[TG] Khôi phục mốc chờ HTTP 429` cho biết thời gian còn lại. Nếu không ghi được tệp, tiến trình hiện tại vẫn tuân thủ thời hạn trong RAM và ghi cảnh báo.
+
+**Trên Northflank**, gắn volume bền vững **riêng** vào `/app/data` của từng dịch vụ và cho UID `10001` quyền ghi để giữ hai tệp qua các lần thay pod. Nếu chỉ dùng ổ tạm, pod mới có thể mất cả ID và thời hạn. Bản cũ chỉ lưu thời hạn trong RAM nên lần nâng cấp đầu có thể cần nhận thêm một phản hồi 429 để lưu mốc chờ. Không cần thêm biến môi trường.
 
 ---
 
@@ -216,7 +232,7 @@ python -m unittest discover -s tests -v
 - Lệnh đầu chạy trên trang mô phỏng với thư mục tạm, không gửi yêu cầu thật tới website và không gửi tin nhắn Telegram.
 - Lệnh thứ hai chạy [bộ kiểm thử](./tests). Bài tích hợp Redis cần biến `TEST_REDIS_URL` trỏ tới cơ sở dữ liệu thử nghiệm riêng.
 
-Bộ kiểm thử có **60 bài** khi bật Redis thử nghiệm. Các bài kiểm tra bao gồm nhường lượt, lưu thời hạn, khôi phục trạng thái, đồng bộ Redis, heartbeat của vòng lặp điều phối, Telegram giả lập, cảnh báo, đọc cgroup, thống kê qua nửa đêm, giới hạn dữ liệu và kiểm tra cache bằng Chromium trên máy cục bộ. `--test` dùng trình mô phỏng riêng và tắt AdBlock. Kết quả ngoại tuyến không đo giới hạn CPU, RAM hay hoạt động của trang thật.
+Bộ kiểm thử có **69 bài** khi bật Redis thử nghiệm. [Các bài kiểm tra Telegram](./tests/test_telegram_limits.py) giả lập chờ hơn 10 tiếng, khởi động lại, lỗi 429 liên tiếp, mất mạng, lỗi lưu tệp và phục hồi. Các bài kiểm tra bao gồm nhường lượt, lưu thời hạn, khôi phục trạng thái, đồng bộ Redis, heartbeat của vòng lặp điều phối, Telegram giả lập, cảnh báo, đọc cgroup, thống kê qua nửa đêm, giới hạn dữ liệu và kiểm tra cache bằng Chromium trên máy cục bộ. `--test` dùng trình mô phỏng riêng và tắt AdBlock. Kết quả ngoại tuyến không đo giới hạn CPU, RAM hay hoạt động của trang thật.
 
 ### Dùng script riêng
 
