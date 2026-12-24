@@ -1,4 +1,4 @@
-"""AutoTik Lite. Python 3.10+, Playwright. Không cần tiện ích trình duyệt."""
+"""AutoTik Lite. Python 3.10+, Patchright (Playwright fork). Không cần tiện ích trình duyệt."""
 import argparse
 import asyncio
 import hashlib
@@ -23,7 +23,7 @@ import monitoring
 import discord_notify
 import discord_channels
 from scripts.bundle import assemble
-from playwright.async_api import async_playwright, Error as BrowserError
+from patchright.async_api import async_playwright, Error as BrowserError
 
 ROOT = Path(__file__).resolve().parent
 SITES = ("tikfollowers.com", "tikfames.com")
@@ -719,16 +719,33 @@ def eligible(queue, data, busy, maximum, now):
     return chosen
 
 async def launch(pw, cfg, folder, show=False, test=False):
-    opts = {"headless": not show, "accept_downloads":False, "service_workers":"block",
-            "viewport":{"width":1280,"height":800}, "locale":"en-US", "timezone_id":"Asia/Ho_Chi_Minh"}
-    if cfg["browser"]=="msedge":
-        opts["channel"]="msedge"
+    is_linux = sys.platform.startswith("linux")
+
+    # Linux: chạy headed qua Xvfb để tránh bị Cloudflare đánh giá là headless.
+    # Windows: giữ headless khi không dùng --show.
+    # Test: luôn headless để không cần màn hình.
+    headless = test or (not show and not is_linux)
+
+    opts = {
+        "headless": headless,
+        "accept_downloads": False,
+        "service_workers": "block",
+        "locale": "en-US",
+        "timezone_id": "Asia/Ho_Chi_Minh",
+    }
+
+    if cfg["browser"] == "msedge":
+        opts["channel"] = "msedge"
+
     if not show:
-        # Giữ bố cục desktop, giảm số pixel cần vẽ và số luồng đồ họa.
-        opts.update(viewport={"width":1024,"height":640}, device_scale_factor=0.65,
-                    reduced_motion="reduce",
-                    args=["--num-raster-threads=1", "--js-flags=--optimize-for-size",
-                          "--disable-smooth-scrolling", "--mute-audio", "--disable-gpu"])
+        # Giữ nhẹ tài nguyên nhưng tránh viewport/scale lạ dễ lộ automation.
+        opts["args"] = [
+            "--num-raster-threads=1",
+            "--js-flags=--optimize-for-size",
+            "--disable-smooth-scrolling",
+            "--mute-audio",
+        ]
+
     domains = () if test else ad_domains()
     if domains:
         # Network.setBlockedURLs covers resources, not top-level navigations.
@@ -736,18 +753,25 @@ async def launch(pw, cfg, folder, show=False, test=False):
         rules = ",".join(f"MAP {prefix}{domain} ~NOTFOUND"
                          for domain in domains for prefix in ("", "*."))
         opts.setdefault("args", []).append("--host-resolver-rules=" + rules)
+
     if test:
-        opts["offline"]=True
-    ctx=await pw.chromium.launch_persistent_context(str(folder/"browser"), **opts)
+        opts["offline"] = True
+
+    ctx = await pw.chromium.launch_persistent_context(str(folder / "browser"), **opts)
+
     if test:
-        test_urls={j["url"] for j in jobs(cfg)}
+        test_urls = {j["url"] for j in jobs(cfg)}
         async def mock(route):
-            req=route.request
-            if req.resource_type=="document" and req.url in test_urls:
-                await route.fulfill(status=200,content_type="text/html; charset=utf-8",body="<html><body><main>Give it a few minutes. Your next free turn in 12:54</main></body></html>")
+            req = route.request
+            if req.resource_type == "document" and req.url in test_urls:
+                await route.fulfill(
+                    status=200,
+                    content_type="text/html; charset=utf-8",
+                    body="<html><body><main>Give it a few minutes. Your next free turn in 12:54</main></body></html>",
+                )
             else:
                 await route.abort()
-        await ctx.route("**/*",mock)
+        await ctx.route("**/*", mock)
     elif domains:
         watch_popups(ctx, domains)
         try:
@@ -756,6 +780,7 @@ async def launch(pw, cfg, folder, show=False, test=False):
         except BrowserError:
             await ctx.close()
             raise
+
     return ctx
 
 def check_location(page, job):
