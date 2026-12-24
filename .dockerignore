@@ -7,9 +7,10 @@
 !main.py
 !heartbeat.py
 !monitoring.py
-
 !coordinator.py
-scripts/__pycache__/
-scripts/*.pyc
 !discord_notify.py
 !discord_channels.py
+!entrypoint.sh
+
+scripts/__pycache__/
+scripts/*.pyc
