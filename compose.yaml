@@ -8,6 +8,9 @@ services:
       - AUTOTIK_SITE
       - AUTOTIK_ADBLOCK
       - SERVICE_NAME
+      - DISCORD_ENABLED
+      - DISCORD_WEBHOOK_URL
+      - TG_ENABLED
       - TG_BOT_TOKEN
       - TG_CHAT_ID
       - TG_STALL_MINUTES

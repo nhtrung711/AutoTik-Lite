@@ -2,7 +2,7 @@
 
 AutoTik-Lite dùng Python 3.10+ và Playwright để quản lý ba tác vụ `follow`, `likes` và `views` trên **TikFollowers** và **TikFames**. Mỗi cặp website và tác vụ có lịch chạy riêng. Với `max_pages = 1`, mỗi tiến trình chỉ xử lý một tác vụ tại một thời điểm và tự đóng trình duyệt khi tất cả tác vụ đang chờ để tiết kiệm RAM.
 
-[Northflank](#northflank) · [Liveness Check](#liveness-check-trên-northflank) · [Theo dõi qua Telegram](#theo-dõi-qua-telegram) · [Cảnh báo](#cảnh-báo-tác-vụ-chậm) · [Tài nguyên và thống kê ngày](#tài-nguyên-và-thống-kê-ngày) · [Cấu hình](#cấu-hình) · [AdBlock](#adblock) · [Đọc log](#đọc-log) · [Chẩn đoán popup](#chẩn-đoán-popup) · [Kiểm thử](#kiểm-thử) · [Docker Compose](#docker-compose) · [Windows](#windows)
+[Northflank](#northflank) · [Liveness Check](#liveness-check-trên-northflank) · [Discord](#discord-và-telegram-dự-phòng) · [Telegram](#theo-dõi-qua-telegram) · [Cảnh báo](#cảnh-báo-tác-vụ-chậm) · [Tài nguyên và thống kê ngày](#tài-nguyên-và-thống-kê-ngày) · [Cấu hình](#cấu-hình) · [AdBlock](#adblock) · [Đọc log](#đọc-log) · [Chẩn đoán popup](#chẩn-đoán-popup) · [Kiểm thử](#kiểm-thử) · [Docker Compose](#docker-compose) · [Windows](#windows)
 
 ---
 
@@ -60,9 +60,42 @@ Nhịp cho biết vòng lặp điều phối còn chạy. Một trang riêng l�
 
 ---
 
+## Discord và Telegram dự phòng
+
+Mỗi dịch vụ sửa một bảng Discord riêng. Bảng hiển thị tiến độ, lỗi, lịch chạy, CPU, RAM, uptime và thống kê ngày. Viền xanh lá biểu thị đang chạy, xanh dương là chờ lịch, vàng là cảnh báo và đỏ là dừng hoặc báo lỗi. Cảnh báo tác vụ chậm và lỗi khiến ứng dụng thoát được gửi thành tin riêng.
+
+### Thiết lập trên hai dịch vụ Northflank
+
+1. Trong Discord trên máy tính, tạo kênh văn bản riêng `#dashboard`. Mở **Edit Channel → Integrations → Webhooks → New Webhook**. Cần quyền **Manage Webhooks**. Tạo hai webhook, đặt tên theo hai dịch vụ rồi chọn **Copy Webhook URL** cho từng webhook. Có thể dùng hai kênh riêng.
+2. Trên Northflank, mở **Services → tên dịch vụ → Environment** và đặt các biến lúc chạy theo bảng. Dán nguyên URL dạng `https://discord.com/api/webhooks/…/…` vào biến bí mật. Không thêm tham số, không chia sẻ URL trong log, ảnh chụp hay Git. Nếu lộ, xóa webhook và tạo lại.
+3. Giữ nguyên `TG_BOT_TOKEN`, `TG_CHAT_ID`, cấu hình heartbeat và mỗi dịch vụ một instance. Lưu và triển khai từng dịch vụ. Trong **Logs** của pod mới, kiểm tra dòng `Website` và `[Discord] Kênh chính · Telegram dự phòng bật`. Lần tạo bảng thành công sẽ có dòng `[Discord] Đã tạo bảng`.
+4. Trên điện thoại, bật thông báo cho Discord và chọn **All Messages** trong cài đặt thông báo của kênh. Bảng được tạo im lặng và chỉnh sửa tại chỗ. Cảnh báo riêng có thể phát thông báo theo cài đặt thiết bị. Webhook không gắn thẻ người dùng.
+
+| Biến | `autotik-lite` | `autotik-lite-2` |
+| --- | --- | --- |
+| `AUTOTIK_SITE` | `tikfollowers.com` | `tikfames.com` |
+| `SERVICE_NAME` | `autotik-lite` | `autotik-lite-2` |
+| `DISCORD_WEBHOOK_URL` | URL webhook thứ nhất | URL webhook thứ hai |
+| `DISCORD_ENABLED` | `1` | `1` |
+| `TG_ENABLED` | `1` | `1` |
+
+### Chọn kênh và xử lý lỗi
+
+| `DISCORD_ENABLED` | `TG_ENABLED` | Hoạt động khi có đủ cấu hình |
+| --- | --- | --- |
+| 1 | 1 | Discord chính, Telegram dự phòng |
+| 1 | 0 | Chỉ Discord |
+| 0 | 1 | Chỉ Telegram |
+| 0 | 0 | Chỉ theo dõi qua log và Health |
+
+- Nếu chưa đặt công tắc, Discord tự bật khi có URL hợp lệ. Telegram tiếp tục hoạt động khi đủ token và chat ID. `TG_STALL_MINUTES` vẫn điều chỉnh cảnh báo chậm cho cả hai kênh.
+- Khi Discord hoạt động, bảng Telegram cũ giữ nguyên mốc cập nhật cuối. Nếu Discord mất kết nối hoặc trả lỗi, ứng dụng thử chuyển sang Telegram nếu được bật và đã hết giới hạn. Khi Discord phục hồi, bảng chính nhận trạng thái mới nhất và Telegram trở lại dự phòng. Không phát lại toàn bộ lịch sử. Nếu cả hai đều bị giới hạn, xem **Logs** trong lúc chờ.
+- Discord chờ theo `retry_after` khi gặp HTTP 429. Lỗi mạng thường chờ 60 giây. Với 401, 403 hoặc webhook không tồn tại, kiểm tra URL và quyền, ứng dụng thử lại sau 5 phút. Nếu xóa riêng tin dashboard, ứng dụng có thể tạo bảng mới sau 15 giây.
+- Tệp `/app/data/discord_dashboard.json` giữ ID bảng, dấu nhận diện webhook và thời hạn thử lại. Gắn volume riêng cho mỗi dịch vụ nếu muốn giữ dữ liệu khi thay pod. Mất tệp có thể tạo thêm bảng. Khi cả tiến trình dừng đột ngột, ứng dụng có thể không kịp gửi thông báo.
+
 ## Theo dõi qua Telegram
 
-Telegram là tùy chọn. Mỗi dịch vụ tạo một bảng điều khiển trong chat, sau đó sửa cùng tin nhắn để hiển thị tiến độ, số xác nhận, lỗi và lịch chờ. Nếu không dùng bot, hãy để cả hai biến `TG_*` chưa đặt.
+Khi Telegram được dùng, mỗi dịch vụ tạo một bảng điều khiển trong chat, sau đó sửa cùng tin nhắn để hiển thị tiến độ, số xác nhận, lỗi và lịch chờ. Nếu không dùng bot, hãy đặt `TG_ENABLED=0`.
 
 | Biến | Cách dùng |
 | --- | --- |
@@ -117,8 +150,8 @@ Popup chặn 2 · Sau OK 3 · Restart 0
 ### Khi Telegram báo HTTP 429
 
 1. Mở **Logs** trên từng dịch vụ, chọn đúng pod đang chạy và lọc `[TG]`. Dòng `HTTP 429` ghi tên lệnh, số giây chờ và thời điểm được thử lại kèm múi giờ. Ví dụ, nếu Telegram trả về `retry_after=36489`, ứng dụng chờ 36.490 giây, gồm một giây dự phòng. Nếu phản hồi thiếu thời hạn hợp lệ, ứng dụng chờ 61 giây.
-2. Giữ dịch vụ chạy. Trong thời gian chờ, ứng dụng ngừng gửi và sửa tin nhắn, kể cả cảnh báo. Sáu tác vụ và Liveness Check vẫn hoạt động theo lịch riêng. Không cần gửi tin thử hoặc khởi động lại để kiểm tra giới hạn.
-3. Hết hạn, bot tự thử gửi trạng thái mới nhất hoặc sửa bảng đã có. Nếu lại gặp 429, bot lưu thời hạn mới. Chỉ khi Telegram chấp nhận cập nhật hoặc xác nhận nội dung đã trùng, log mới hiện `[TG] Đã phục hồi sau HTTP 429` và ứng dụng xóa tệp chờ.
+2. Giữ dịch vụ chạy. Trong thời gian chờ, ứng dụng ngừng gửi và sửa tin nhắn Telegram, kể cả cảnh báo. Sáu tác vụ và Liveness Check vẫn hoạt động theo lịch riêng. Không cần gửi tin thử hoặc khởi động lại để kiểm tra giới hạn.
+3. Hết hạn, nếu cần dùng Telegram, bot tự thử gửi trạng thái mới nhất hoặc sửa bảng đã có. Nếu lại gặp 429, bot lưu thời hạn mới. Chỉ khi Telegram chấp nhận cập nhật hoặc xác nhận nội dung đã trùng, log mới hiện `[TG] Đã phục hồi sau HTTP 429` và ứng dụng xóa tệp chờ.
 
 Mỗi dịch vụ lưu thời hạn trong `/app/data/tg_cooldown.json` cùng mã băm nhận diện cặp bot và chat. Tệp không chứa token hoặc ID chat dạng rõ. Khi khởi động lại với cùng cấu hình, log `[TG] Khôi phục mốc chờ HTTP 429` cho biết thời gian còn lại. Nếu không ghi được tệp, tiến trình hiện tại vẫn tuân thủ thời hạn trong RAM và ghi cảnh báo.
 
@@ -229,10 +262,10 @@ python main.py --test
 python -m unittest discover -s tests -v
 ```
 
-- Lệnh đầu chạy trên trang mô phỏng với thư mục tạm, không gửi yêu cầu thật tới website và không gửi tin nhắn Telegram.
+- Lệnh đầu chạy trên trang mô phỏng với thư mục tạm, không gửi yêu cầu thật tới website và không gửi tin nhắn Telegram hay Discord.
 - Lệnh thứ hai chạy [bộ kiểm thử](./tests). Bài tích hợp Redis cần biến `TEST_REDIS_URL` trỏ tới cơ sở dữ liệu thử nghiệm riêng.
 
-Bộ kiểm thử có **69 bài** khi bật Redis thử nghiệm. [Các bài kiểm tra Telegram](./tests/test_telegram_limits.py) giả lập chờ hơn 10 tiếng, khởi động lại, lỗi 429 liên tiếp, mất mạng, lỗi lưu tệp và phục hồi. Các bài kiểm tra bao gồm nhường lượt, lưu thời hạn, khôi phục trạng thái, đồng bộ Redis, heartbeat của vòng lặp điều phối, Telegram giả lập, cảnh báo, đọc cgroup, thống kê qua nửa đêm, giới hạn dữ liệu và kiểm tra cache bằng Chromium trên máy cục bộ. `--test` dùng trình mô phỏng riêng và tắt AdBlock. Kết quả ngoại tuyến không đo giới hạn CPU, RAM hay hoạt động của trang thật.
+Bộ kiểm thử có **80 bài** khi bật Redis thử nghiệm. [Kiểm thử Discord](./tests/test_discord.py) dùng webhook giả lập để kiểm tra chuyển kênh, giới hạn API, phục hồi và tạo lại bảng. [Các bài kiểm tra Telegram](./tests/test_telegram_limits.py) giả lập chờ hơn 10 tiếng, khởi động lại, lỗi 429 liên tiếp, mất mạng, lỗi lưu tệp và phục hồi. Các bài kiểm tra bao gồm nhường lượt, lưu thời hạn, khôi phục trạng thái, đồng bộ Redis, heartbeat của vòng lặp điều phối, Telegram giả lập, cảnh báo, đọc cgroup, thống kê qua nửa đêm, giới hạn dữ liệu và kiểm tra cache bằng Chromium trên máy cục bộ. `--test` dùng trình mô phỏng riêng và tắt AdBlock. Kết quả ngoại tuyến không đo giới hạn CPU, RAM hay hoạt động của trang thật.
 
 ### Dùng script riêng
 
@@ -256,7 +289,7 @@ docker compose ps
 docker compose logs -f --tail=100
 ```
 
-Compose chuyển các biến tùy chọn `AUTOTIK_SITE`, `AUTOTIK_ADBLOCK`, `AUTOTIK_REDIS_URL`, `SERVICE_NAME`, `TG_BOT_TOKEN` và `TG_CHAT_ID` từ môi trường hoặc tệp `.env` cục bộ. Sau khi sửa biến, chạy `docker compose up -d --force-recreate`. Không đưa `.env` vào Git.
+Compose chuyển các biến tùy chọn `AUTOTIK_SITE`, `AUTOTIK_ADBLOCK`, `AUTOTIK_REDIS_URL`, `SERVICE_NAME`, `DISCORD_WEBHOOK_URL`, `DISCORD_ENABLED`, `TG_ENABLED`, `TG_STALL_MINUTES`, `TG_BOT_TOKEN` và `TG_CHAT_ID` từ môi trường hoặc tệp `.env` cục bộ. Sau khi sửa biến, chạy `docker compose up -d --force-recreate`. Không đưa `.env` vào Git.
 
 Nhấn `Ctrl+C` để thoát màn hình log. Container vẫn chạy nền. Dùng hai lệnh sau để kiểm tra popup gần đây.
 
@@ -283,6 +316,6 @@ Yêu cầu Python 3.10 trở lên. Các tệp thao tác nhanh nằm tại thư m
 
 ---
 
-Chỉ sử dụng với tài khoản và nội dung bạn được phép quản lý, tuân thủ điều khoản của các nền tảng. Giữ bí mật thư mục `data/`, `TG_BOT_TOKEN`, khóa SSH và chuỗi kết nối Redis.
+Chỉ sử dụng với tài khoản và nội dung bạn được phép quản lý, tuân thủ điều khoản của các nền tảng. Giữ bí mật thư mục `data/`, `TG_BOT_TOKEN`, `DISCORD_WEBHOOK_URL`, khóa SSH và chuỗi kết nối Redis.
 
 **nhtzxje** · [@nhtrung711](https://github.com/nhtrung711)

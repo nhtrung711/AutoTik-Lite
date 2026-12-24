@@ -20,6 +20,7 @@ from contextlib import contextmanager, suppress
 from coordinator import connect
 from heartbeat import Heartbeat
 import monitoring
+import discord_notify
 from scripts.bundle import assemble
 from playwright.async_api import async_playwright, Error as BrowserError
 
@@ -138,6 +139,8 @@ def _tg_service_name():
 
 
 def telegram_enabled():
+    if not discord_notify.enabled("TG_ENABLED"):
+        return False
     token = os.getenv("TG_BOT_TOKEN", "")
     chat = os.getenv("TG_CHAT_ID", "")
     if token.strip() and chat.strip():
@@ -222,7 +225,7 @@ def _tg_call_sync(method, payload):
     token = (os.getenv("TG_BOT_TOKEN") or "").strip()
     chat_id = (os.getenv("TG_CHAT_ID") or "").strip()
     now = time.monotonic()
-    if not token or not chat_id or now < _tg_blocked_until:
+    if not discord_notify.enabled("TG_ENABLED") or not token or not chat_id or now < _tg_blocked_until:
         return "skip", None
     writing = method in ("sendMessage", "editMessageText")
     if writing:
@@ -288,9 +291,13 @@ def _progress_bar(metric):
     return text
 
 class TelegramDashboard:
-    """Giữ duy nhất 1 tin nhắn bảng điều khiển và cập nhật tại chỗ."""
+    """One writer for Discord and its optional Telegram fallback."""
 
-    def __init__(self, folder, sites, queue, data, monitor=None):
+    def __init__(self, folder, sites, queue, data, monitor=None, discord=None):
+        self.discord = discord
+        self.next_discord = 0
+        self.telegram = telegram_enabled()
+        self.last_channel = None
         self.monitor = monitor
         self.state_path = folder / "tg_dashboard.json"
         self.sites = list(sites)
@@ -410,7 +417,14 @@ class TelegramDashboard:
         message = (f"⚠️ Chưa có tiến triển mới ít nhất {monitor.threshold//60} phút"
                    + "\n" + "\n".join(late) + "\nKiểm tra Logs và Health trên Northflank.")
         monitor.retry_at = now + 60
-        if await asyncio.to_thread(send_telegram_sync, message):
+        sent = False
+        if self.discord and now >= self.discord.retry_at:
+            self.next_discord = now + TG_MIN_GAP
+            sent = await asyncio.to_thread(self.discord.send, f"[{_tg_service_name()}] {message}",
+                                           0xED4245, alert=True)
+        if not sent and self.telegram:
+            sent = await asyncio.to_thread(send_telegram_sync, message)
+        if sent:
             monitor.notified.update(k for k in late if monitor.since[k] == starts[k])
         # Leave the next dashboard edit to the rate-limited writer loop.
         self.ping()
@@ -419,23 +433,45 @@ class TelegramDashboard:
     async def push(self, stopped=False):
         """Return True to schedule a follow-up at the next allowed write."""
         self.wake.clear()
-        if not os.getenv("TG_BOT_TOKEN", "").strip() or not self.chat_id:
-            return
         now = time.monotonic()
-        if now < max(_tg_blocked_until, _tg_next_write) or (self.stopping and not stopped):
+        primary = self.discord and now >= self.discord.retry_at
+        if self.stopping and not stopped:
             return
-        if not stopped and not _tg_blocked_until and await self.notify_stalls(now):
+        if primary:
+            if now < self.next_discord:
+                return
+        elif not self.telegram or now < max(_tg_blocked_until, _tg_next_write):
+            return
+        if not stopped and (primary or not _tg_blocked_until) and await self.notify_stalls(now):
             return True
         signature = self.render(stopped=stopped, signature=True)
-        if (not _tg_blocked_until and signature == self.last_signature
+        channel = "discord" if primary else "telegram"
+        retry = self.discord.retry_at if primary else _tg_blocked_until
+        if (not retry and self.last_channel == channel and signature == self.last_signature
                 and now - self.last_sent < TG_HEARTBEAT):
             return
         text = self.render(stopped=stopped) + "\n\nCập nhật: " + datetime.now().strftime("%H:%M:%S")
+        if primary:
+            warning = "⚠️" in text
+            color = 0xED4245 if stopped else 0xFEE75C if warning else 0x57F287 if self.active else 0x3498DB
+            self.next_discord = now + TG_MIN_GAP
+            if await asyncio.to_thread(self.discord.send, text, color, stopped=stopped):
+                self.last_channel = "discord"
+                self.last_signature, self.last_sent = signature, now
+                return
+            if not self.telegram:
+                return
+            if time.monotonic() < max(_tg_blocked_until, _tg_next_write):
+                return True
+            log("[TG] Dùng bảng dự phòng")
+        if self.discord:
+            text = "⚠️ Dự phòng · Discord chưa cập nhật\n" + text
         if self.msg_id is not None:
             status, _ = await asyncio.to_thread(_tg_call_sync, "editMessageText", {
                 "message_id": self.msg_id, "text": text,
             })
             if status in ("ok", "unchanged"):
+                self.last_channel = "telegram"
                 self.last_signature, self.last_sent = signature, now
                 return
             if status != "missing":
@@ -454,16 +490,29 @@ class TelegramDashboard:
             if isinstance(mid, int):
                 self.msg_id = mid
                 self._save_msg_id()
+                self.last_channel = "telegram"
                 self.last_signature, self.last_sent = signature, now
 
     def delay(self, now):
         # Events can shorten an idle interval when work starts, never bypass it.
+        dc = self.discord
+        if dc and now >= dc.retry_at:
+            if self.stopping:
+                return max(0, self.next_discord - now) if dc.mid else 0
+            if dc.retry_at:
+                return max(0, self.next_discord - now)
+            return self.refresh_delay(now, self.next_discord, 0)
+        if dc and not self.telegram:
+            return 0 if self.stopping else dc.retry_at - now
         if self.stopping:
             if self.msg_id is None or now < _tg_blocked_until:
                 return 0
             return max(0, _tg_next_write - now)
-        deadline = max(_tg_blocked_until, _tg_next_write)
-        if self.last_check is not None and self.last_check >= _tg_blocked_until:
+        wait = self.refresh_delay(now, max(_tg_blocked_until, _tg_next_write), _tg_blocked_until)
+        return min(wait, dc.retry_at - now) if dc else wait
+
+    def refresh_delay(self, now, deadline, blocked_until):
+        if self.last_check is not None and self.last_check >= blocked_until:
             interval = TG_ACTIVE_INTERVAL if self.active or self.was_active else TG_IDLE_INTERVAL
             refresh = self.last_check + interval
             if self.last_signature is not None and self.last_check < self.last_sent + TG_HEARTBEAT:
@@ -472,7 +521,7 @@ class TelegramDashboard:
         return max(0, deadline - now)
 
     async def loop(self):
-        if not self.chat_id or not os.getenv("TG_BOT_TOKEN", "").strip():
+        if not self.telegram and not self.discord:
             return
         # One writer owns alerts, edits, replacements and the final status.
         while True:
@@ -937,7 +986,7 @@ async def coordinated_job(schedule, lease, job, page, entry, folder, save_state,
         raise RuntimeError("Không lưu được lịch chung, dừng để tránh chạy trùng") from None
 
 
-async def run(pw, cfg, folder, show=False, test=False, schedule=None, heartbeat=None):
+async def run(pw, cfg, folder, show=False, test=False, schedule=None, heartbeat=None, discord=None):
     queue = jobs(cfg, show)
     log("Website:", ", ".join(cfg["sites"]), "·", len(queue), "tác vụ · AdBlock:", "off (test)" if test else _adblock_mode())
     state_file = folder / "status.json"
@@ -957,8 +1006,8 @@ async def run(pw, cfg, folder, show=False, test=False, schedule=None, heartbeat=
     next_cleanup = 0
     dashboard = None
     tg_task = None
-    if not test and telegram_enabled():
-        dashboard = TelegramDashboard(folder, cfg["sites"], queue, data, monitor)
+    if not test and (discord or telegram_enabled()):
+        dashboard = TelegramDashboard(folder, cfg["sites"], queue, data, monitor, discord)
         tg_task = asyncio.create_task(dashboard.loop())
 
     busy = {}
@@ -1051,7 +1100,10 @@ async def run(pw, cfg, folder, show=False, test=False, schedule=None, heartbeat=
 
 
 async def main(args):
-    if not args.test and os.getenv("TG_BOT_TOKEN", "").strip() and os.getenv("TG_CHAT_ID", "").strip():
+    args.discord = None if args.test else discord_notify.configured(ROOT / "data", log, save)
+    if args.discord:
+        log("[Discord] Kênh chính · Telegram dự phòng", "bật" if telegram_enabled() else "tắt")
+    if not args.test and telegram_enabled():
         _tg_restore(ROOT / "data")
     cfg=load_config()
     if sys.platform == "linux" and not args.test:
@@ -1076,7 +1128,7 @@ async def run_app(args, cfg):
             async with connect(os.getenv("AUTOTIK_REDIS_URL")) as schedule:
                 log("Lịch chung Redis" if schedule else "Lịch cục bộ, không đồng bộ giữa các máy")
                 heartbeat = Heartbeat(log) if os.getenv("AUTOTIK_HEARTBEAT") == "1" else None
-                await run(pw, cfg, folder, args.show, schedule=schedule, heartbeat=heartbeat)
+                await run(pw, cfg, folder, args.show, schedule=schedule, heartbeat=heartbeat, discord=args.discord)
 
 if __name__=="__main__":
     if hasattr(sys.stdout,"reconfigure"):
@@ -1091,8 +1143,11 @@ if __name__=="__main__":
         log("Đã dừng")
     except (BrowserError,ValueError,OSError,RuntimeError,KeyError,ScheduleError) as err:
         log("Không thể chạy:",err)
-        if not args.test and telegram_enabled() and time.monotonic() >= _tg_blocked_until:
+        message = f"❌ Tool dừng do lỗi: {type(err).__name__}. Xem log dịch vụ."
+        sent = not args.test and args.discord and args.discord.send(
+            f"[{_tg_service_name()}] {message}", 0xED4245, alert=True)
+        if not args.test and not sent and telegram_enabled() and time.monotonic() >= _tg_blocked_until:
             # The async writer has exited. Preserve the gap after its final edit.
             time.sleep(max(0, _tg_next_write - time.monotonic()))
-            send_telegram_sync(f"❌ Tool dừng do lỗi: {type(err).__name__}. Xem log dịch vụ.")
+            send_telegram_sync(message)
         sys.exit(1)
