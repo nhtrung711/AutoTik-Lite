@@ -69,7 +69,7 @@ Mỗi dịch vụ sửa một bảng Discord riêng. Bảng hiển thị tiến 
 | Kênh văn bản | Số webhook cho hai dịch vụ | Nội dung |
 | --- | --- | --- |
 | `#dashboard` | 2 riêng | Mỗi dịch vụ sửa một bảng gồm Follow, Likes, Views, thanh tiến độ, CPU, RAM, uptime và thống kê hôm nay. Discord hiển thị thời gian tương đối đến lượt tiếp theo. |
-| `#alerts` | 1 dùng chung | Tác vụ chậm, lượt lỗi, RAM cao và lỗi khiến ứng dụng phải thoát. |
+| `#alerts` | 1 dùng chung | Tác vụ chậm, lượt lỗi, yêu cầu xác minh, RAM cao và lỗi khiến ứng dụng phải thoát. |
 | `#daily-report` | 1 dùng chung | Mỗi dịch vụ gửi một báo cáo của ngày hôm trước lúc 00:00 theo giờ tiến trình. Docker mặc định dùng giờ Việt Nam. |
 | `#logs` | 1 dùng chung | Khởi động, đổi tác vụ, chờ lịch, trạng thái kết nối của bảng và dừng dịch vụ. Đây là bản tóm tắt, log đầy đủ vẫn nằm trên Northflank. |
 
@@ -100,7 +100,7 @@ Mỗi dịch vụ sửa một bảng Discord riêng. Bảng hiển thị tiến 
 - Mỗi 30 giây ứng dụng kiểm tra trạng thái lượt lỗi và thay đổi hoạt động. Trạng thái ngắn giữa hai lần kiểm tra có thể chỉ xuất hiện trong log Northflank. Tiến trình bị tắt đột ngột có thể không gửi kịp thông báo.
 - Báo cáo lấy số liệu từ `daily.json`. Nếu dịch vụ khởi động muộn, nó kiểm tra lại ngày hôm qua. Không có dữ liệu thì không gửi. Sau khi gửi thành công, ứng dụng lưu ngày trong `discord_report_sent.json` để hạn chế gửi lại khi restart. Gắn volume riêng cho từng dịch vụ tại `/app/data` để giữ dữ liệu qua lần thay pod.
 - Ba webhook bổ sung là tùy chọn. Nếu thiếu URL cảnh báo, các cảnh báo tác vụ chậm và lỗi dừng vẫn đi qua webhook chính như trước. Nếu thiếu URL báo cáo hoặc nhật ký, ứng dụng bỏ qua kênh tương ứng. URL sai định dạng hoặc trùng webhook khác trong cùng dịch vụ cũng được bỏ qua.
-- Mỗi webhook có thời hạn thử lại riêng. Telegram dự phòng cho bảng, cảnh báo chậm và lỗi dừng. Nhật ký, báo cáo ngày, cảnh báo RAM và lượt lỗi chỉ đi qua kênh Discord tương ứng.
+- Mỗi webhook có thời hạn thử lại riêng. Telegram dự phòng cho bảng, cảnh báo chậm và lỗi dừng. Nhật ký, báo cáo ngày, cảnh báo RAM, xác minh và lượt lỗi chỉ đi qua kênh Discord tương ứng.
 
 ### Chọn kênh và xử lý lỗi
 
@@ -237,9 +237,11 @@ Bộ lọc dùng quy tắc của Chromium để cho phép trình duyệt tận d
 | `Xác nhận` tăng | Website báo thêm một lượt thành công (không đo trực tiếp biến động trên TikTok). |
 | `Chờ lượt tiếp theo` | Đã lưu mốc đến hạn và nhường trang. Xem trường `next` trong `data/status.json` khi không có log mới. |
 | `Xác minh / Popup, nhường lượt · 120s` | Chỉ tác vụ gặp popup bị hẹn lại. Tác vụ khác vẫn chạy bình thường nếu đến hạn. |
+| `Web yêu cầu xác minh` | Trang hiện yêu cầu hoàn tất kiểm tra bảo mật. Nếu chưa có xác nhận hoặc lịch từ web, tác vụ nhường trang và hẹn kiểm tra lại sau 15 phút. |
+| `Tìm kiếm quá 45s, nhường lượt` | Biểu mẫu vẫn hiện và chưa có kết quả. Chế độ nền nhường trang và hẹn lại sau 120 giây nếu chưa có lịch. |
 | `Lỗi bước tạm thời` | Số lỗi bước vừa tăng. Chờ kết quả cuối lượt trước khi kết luận. |
 | `Lượt lỗi` | Lượt kết thúc do lỗi, ví dụ hết thời gian hoặc trang không phản hồi. |
-| `Popup chặn lượt` | Xuất hiện hộp thoại khi chưa có xác nhận mới hay lịch web. |
+| `Popup chặn lượt` | Xuất hiện hộp thoại hoặc thông báo xác minh ngay trên trang khi chưa có xác nhận mới hay lịch web. |
 | `Popup sau xác nhận` | Đã thấy số xác nhận tăng trong lượt này trước hoặc cùng lúc phát hiện popup. Giữ nguyên lịch đã nhận. |
 | `Lỗi chọn` hoặc `Lỗi tải` lặp lại | Kiểm tra tệp gần nhất (ví dụ `data/tikfames.com-likes.json`) để xem tối đa 100 sự kiện. |
 | `[TG] Lỗi HTTP` / `[TG] Không gửi được` | Lỗi kết nối tới Telegram API (kiểm tra lại `TG_BOT_TOKEN`, `TG_CHAT_ID` hoặc mạng). Không ảnh hưởng luồng chạy chính. |
@@ -257,7 +259,7 @@ Bộ lọc dùng quy tắc của Chromium để cho phép trình duyệt tận d
 - Nếu trang không có trạng thái nhận diện được quá 20 giây (`Trang đứng yên không rõ trạng thái`), ứng dụng tải lại ngay mà không đợi đủ 10 lỗi liên tiếp. Log `Đã tải lại trang · Tổng … · Trong lượt …` phân biệt tổng tích lũy và số lần của lượt hiện tại.
 - Giới hạn mỗi lượt là **720 giây** tổng thời gian, hoặc **120 giây** chưa có tiến triển mới. Chỉ bước mới, tỷ lệ cao hơn trong cùng bước hoặc số xác nhận tăng mới được tính. Số lỗi tăng, tải lại và quét lại đến mức cũ không kéo dài giới hạn này. Ở chế độ nền, bước chọn tài khoản có giới hạn cộng dồn **120 giây** qua các lần tải lại.
 - Sau **3 lần tải lại trong cùng một lượt chạy nền**, tác vụ nhường trang cho việc khác. Nếu chưa có lịch của website, ứng dụng hẹn lại sau 120 giây. Chế độ `--show` giữ thao tác tải lại thủ công.
-- Khi gặp popup ở chế độ nền, tác vụ nhường lượt ngay và giữ lịch có sẵn từ website (hoặc hẹn lại sau **120 giây** nếu chưa có lịch).
+- Khi gặp popup ở chế độ nền, tác vụ nhường lượt ngay và giữ lịch có sẵn từ website (nếu chưa có lịch, mặc định hẹn lại sau **120 giây**, riêng yêu cầu xác minh rõ ràng trước xác nhận là **15 phút**).
 - Trạng thái tạm dừng được lưu qua các lần khởi động lại nếu giữ nguyên thư mục `data/`. Dùng `--show` với cùng thư mục để tiếp tục thủ công.
 
 ---
@@ -265,6 +267,12 @@ Bộ lọc dùng quy tắc của Chromium để cho phép trình duyệt tận d
 ## Chẩn đoán popup
 
 Tìm `[POPUP]` trong **Logs**. Dòng `Có hộp thoại` cho biết có hộp thoại xuất hiện trên trang. Dòng `Không thấy hộp thoại · Cụm chữ trên trang = security check` chỉ báo có cụm chữ trùng khớp, chưa đủ để kết luận IP bị chặn.
+
+Khi Follow, Likes hoặc Views vẫn hiện biểu mẫu sau lần tìm đầu tiên, ứng dụng chờ tối đa 45 giây để trang phản hồi. Chế độ nền không bấm tìm lại chỉ vì biểu mẫu cũ vẫn hiện. Nếu trang chuyển sang bước khác trong lúc chờ, ứng dụng xử lý trạng thái mới ngay.
+
+Khi thấy đúng câu `Please complete the security check`, log ghi thêm `Web yêu cầu xác minh` kể cả khi không có hộp thoại. Kiểm tra trực tiếp trên website. Ứng dụng không giải xác minh và không tính lượt này thành công. Một phiên trình duyệt trên máy cá nhân có thể khác phiên đang chạy trên Northflank. Khi cần thao tác thủ công tại máy chạy ứng dụng, dùng `python main.py --show` với cùng thư mục dữ liệu sau khi dừng tiến trình chạy nền, trên máy có giao diện đồ họa.
+
+Với webhook `#alerts`, ứng dụng báo một lần cho mỗi tác vụ đang cần xác minh và không lặp lại khi trạng thái đó còn tiếp diễn. Các tác vụ khác vẫn được xử lý theo lịch. Không cần thay đổi heartbeat hoặc webhook.
 
 Trong **Shell** của dịch vụ Northflank, đọc bản ghi gần nhất của từng tác vụ bằng lệnh:
 
@@ -288,7 +296,7 @@ python -m unittest discover -s tests -v
 - Lệnh đầu chạy trên trang mô phỏng với thư mục tạm, không gửi yêu cầu thật tới website và không gửi tin nhắn Telegram hay Discord.
 - Lệnh thứ hai chạy [bộ kiểm thử](./tests). Bài tích hợp Redis cần biến `TEST_REDIS_URL` trỏ tới cơ sở dữ liệu thử nghiệm riêng.
 
-Bộ kiểm thử có **91 bài** khi bật Redis thử nghiệm. [Kiểm thử bốn kênh](./tests/test_channels.py) kiểm tra bố cục, phân luồng, giới hạn riêng, cảnh báo RAM và báo cáo qua nửa đêm. [Kiểm thử Discord](./tests/test_discord.py) dùng webhook giả lập để kiểm tra chuyển kênh, giới hạn API, phục hồi và tạo lại bảng. [Các bài kiểm tra Telegram](./tests/test_telegram_limits.py) giả lập chờ hơn 10 tiếng, khởi động lại, lỗi 429 liên tiếp, mất mạng, lỗi lưu tệp và phục hồi. Các bài kiểm tra bao gồm nhường lượt, lưu thời hạn, khôi phục trạng thái, đồng bộ Redis, heartbeat của vòng lặp điều phối, Telegram giả lập, cảnh báo, đọc cgroup, thống kê qua nửa đêm, giới hạn dữ liệu và kiểm tra cache bằng Chromium trên máy cục bộ. `--test` dùng trình mô phỏng riêng và tắt AdBlock. Kết quả ngoại tuyến không đo giới hạn CPU, RAM hay hoạt động của trang thật.
+Bộ kiểm thử có **97 bài** khi bật Redis thử nghiệm. [Kiểm thử xác minh](./tests/test_verification.py) mô phỏng phản hồi chậm, yêu cầu bảo mật trên sáu biểu mẫu và việc giữ lịch đã nhận. [Kiểm thử bốn kênh](./tests/test_channels.py) kiểm tra bố cục, phân luồng, giới hạn riêng, cảnh báo RAM và báo cáo qua nửa đêm. [Kiểm thử Discord](./tests/test_discord.py) dùng webhook giả lập để kiểm tra chuyển kênh, giới hạn API, phục hồi và tạo lại bảng. [Các bài kiểm tra Telegram](./tests/test_telegram_limits.py) giả lập chờ hơn 10 tiếng, khởi động lại, lỗi 429 liên tiếp, mất mạng, lỗi lưu tệp và phục hồi. Các bài kiểm tra bao gồm nhường lượt, lưu thời hạn, khôi phục trạng thái, đồng bộ Redis, heartbeat của vòng lặp điều phối, Telegram giả lập, cảnh báo, đọc cgroup, thống kê qua nửa đêm, giới hạn dữ liệu và kiểm tra cache bằng Chromium trên máy cục bộ. `--test` dùng trình mô phỏng riêng và tắt AdBlock. Kết quả ngoại tuyến không đo giới hạn CPU, RAM hay hoạt động của trang thật.
 
 ### Dùng script riêng
 

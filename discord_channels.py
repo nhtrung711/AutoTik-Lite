@@ -98,6 +98,7 @@ class Channels:
         self.hot = 0
         self.ram_warned = False
         self.failing = set()
+        self.verifying = set()
         self.previous = None
         self.log_retry = 0
         self.stop = asyncio.Event()
@@ -163,9 +164,16 @@ class Channels:
         self.failing.intersection_update(failed)
         if failed - self.failing:
             messages.append("⚠️ Lượt lỗi · " + ", ".join(sorted(failed - self.failing)))
+        # Keep the flag between polls and during a recheck. Rearm after recovery.
+        checks = {k for k in self.monitor.since if self.board.data[k].get("security_required")}
+        self.verifying.intersection_update(checks)
+        if checks - self.verifying:
+            messages.append("🔐 Web yêu cầu xác minh · " + ", ".join(sorted(checks - self.verifying))
+                            + "\nKiểm tra trực tiếp trên website. Tác vụ sẽ kiểm tra lại sau 15 phút.")
         if messages and await self.post("alerts", "\n".join(messages), 0xED4245, silent=False):
             self.ram_warned |= high
             self.failing = failed
+            self.verifying = checks
 
     async def loop(self, role):
         action = {"daily": self.report, "alerts": self.alerts, "logs": self.events}[role]

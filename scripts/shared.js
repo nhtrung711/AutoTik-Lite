@@ -218,6 +218,25 @@
             css.visibility === 'visible' && css.opacity !== '0';
     }
 
+    const verification = /verify you are human|checking your browser|security check|xác minh bạn là người|complete the captcha|confirm you are human/i;
+    const human = new RegExp(verification.source + '|xem thêm nội dung', 'i');
+
+    // A pending search can leave the original form enabled for tens of seconds.
+    // In background mode return control to the scheduler instead of submitting again.
+    function waitingForSearch(now, label) {
+        if (!searched) return false;
+        if (now - searchAt < 45_000) {
+            setStep(label, 'Đã gửi tìm kiếm · Chờ web phản hồi');
+            return true;
+        }
+        if (!liteMode) return false;
+        if (currentStep !== 'Tìm kiếm quá hạn') {
+            plus('errors');
+            setStep('Tìm kiếm quá hạn', 'Không có phản hồi sau 45s · Không gửi lại trong lượt này', 'warn');
+        }
+        return true;
+    }
+
     function enabled(el) {
         if (!visible(el) || el.closest(':disabled, [aria-disabled="true"], [aria-busy="true"]') ||
             getComputedStyle(el).pointerEvents === 'none') return false;

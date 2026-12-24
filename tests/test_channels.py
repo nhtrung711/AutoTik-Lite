@@ -74,6 +74,23 @@ class ChannelTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.calls[1][2]["flags"],4096)
         self.assertIsNone(self.primary.mid)
 
+    async def test_security_alert_rearms_only_after_recovery(self):
+        entry = self.data["site/views"]
+        entry["security_required"] = True
+        await self.channels.alerts()
+        self.board.active.add("site/views")
+        await self.channels.alerts()
+        self.assertEqual(len(self.calls), 1)
+        role, _, body = self.calls[0]
+        self.assertEqual(role, "2")
+        self.assertIn("Web yêu cầu xác minh", body["embeds"][0]["description"])
+        self.assertNotIn("flags", body)
+        entry.pop("security_required")
+        await self.channels.alerts()
+        entry["security_required"] = True
+        await self.channels.alerts()
+        self.assertEqual(len(self.calls), 2)
+
     async def test_failed_round_dedup(self):
         self.data["site/likes"]["outcome"] = "Lượt lỗi"
         await self.channels.alerts()

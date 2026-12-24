@@ -1172,7 +1172,6 @@
         const retryButton=findRetryButton(modal || document);
         const isServiceMessage = /service (?:is )?(?:temporarily )?unavailable|delivery service is busy|under maintenance right now|please try again in a few minutes|try again later|something went wrong|network error|request (?:failed|timed out)|failed to (?:fetch|send|load)|could(?:n't|n’t| not) (?:send|load|process|find)|unable to (?:send|load|process)|no response|unexpected error|server error|error occurred|please try again[.!]|không có phản hồi|đã xảy ra lỗi|tạm thời không khả dụng/i;
         const temporaryBreak = /deliveries are paused|taking a short break|taking a quick break|service is paused/i;
-        const human=/verify you are human|checking your browser|security check|xác minh bạn là người|xem thêm nội dung|complete the captcha|confirm you are human/i;
         const retryDialog=dialogs.length===1 && retryButton && (isServiceMessage.test(read(modal)) || temporaryBreak.test(read(modal)));
         if ((modal && !retryDialog) || human.test(text)) {
             loadingState = null;
@@ -1354,10 +1353,7 @@
 
         if(liveForm && !loading){
             unknownSince=readySince=limitSince=0;
-            if(searched && now-searchAt<12000){
-                setStep('Tìm video','Đã gửi link · Chờ phản hồi');
-                return 1200;
-            }
+            if (waitingForSearch(now, 'Tìm video')) return 1200;
             const retrySearch=searched;
             if(retrySearch){
                 searched=false;

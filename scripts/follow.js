@@ -1100,13 +1100,12 @@
             unknownSince = now;
         }
 
-        if (dismissPopup(text)) {
+        if (!verification.test(text) && dismissPopup(text)) {
             loadingState = null;
             return 1500;
         }
 
         const modal = [...document.querySelectorAll('dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"]')].find(visible);
-        const human = /verify you are human|checking your browser|security check|xác minh bạn là người|xem thêm nội dung/i;
         if (modal || human.test(text)) {
             loadingState = null;
             if (typeof capturePopupInfo === 'function') capturePopupInfo(modal, human, text);
@@ -1407,9 +1406,10 @@
             limitSince = 0;
             chosen = false;
 
-            if (searched && now - searchAt > 8000) {
+            if (waitingForSearch(now, 'Tìm tài khoản')) return 1200;
+            if (searched) {
                 searched = false;
-                if (bumpStepError('submit', 'Tìm tài khoản quá 8s không phản hồi')) return 10000;
+                if (bumpStepError('submit', 'Tìm tài khoản quá 45s không phản hồi')) return 10000;
             }
 
             if (filled && inputProbe.value.trim() === '' && now - fillAt > 2500) filled = false;
@@ -1437,12 +1437,11 @@
                 return 1000;
             }
 
-            if (searched) {
-                setStep('Tìm tài khoản', 'Đã gửi tìm kiếm · Chờ web phản hồi');
-                return 2000;
-            }
-
             const button = searchButton(inputProbe);
+            if (button && !enabled(button)) {
+                setStep('Tìm tài khoản', 'Chờ nút tìm khả dụng');
+                return 1200;
+            }
             if (button) {
                 searched = true;
                 searchAt = now;

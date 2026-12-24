@@ -34,6 +34,7 @@ PATHS = {
 }
 PAUSE = 5
 IDLE_LIMIT = 120
+SECURITY_RECHECK = 15 * 60
 MAX_TURN_RELOADS = 3
 HARD_LIMIT = 720
 READ_LIMIT = 15
@@ -623,6 +624,7 @@ BRIDGE = r"""
                     /sign in|log in|đăng nhập/i.test(message) ? 'login' :
                     /advertisement|watch an ad|quảng cáo/i.test(message) ? 'ad' : '',
                 phrase: inside || match,
+                securityRequired: /please complete the security check\b/i.test(text),
                 location: inside ? 'dialog' : match ? 'page' : 'none',
                 form: !!sensitive,
                 excerpt: /password|passcode|token|secret|otp|mật khẩu|mã xác thực|verification code/i.test(excerpt)
@@ -837,6 +839,8 @@ def report_popup(folder, job, popup, after_ok=False):
         for hint, name in (("consent", "cookie/đồng ý"), ("login", "đăng nhập"), ("ad", "quảng cáo")):
             if popup.get("hint") == hint:
                 reason += f" · Có từ khóa {name}"
+    if popup.get("securityRequired") is True:
+        reason += " · Web yêu cầu xác minh (Please complete the security check)"
     if popup.get("form"):
         reason += " · Ẩn nội dung biểu mẫu"
     if after_ok:
@@ -898,8 +902,15 @@ async def watch(item, entry, save_state, show, test):
                 item["protected"] = item["due"]
             if status["paused"] and not show:
                 return "Đã dừng trong badge, mở chế độ xem để tiếp tục"
+            if not show and status["step"] == "Tìm kiếm quá hạn":
+                return "Tìm kiếm quá 45s, nhường lượt"
             if not show and status["step"] == "Xác minh / Popup":
-                # Leave the prompt untouched. Finish normally to save any site deadline.
+                # Only an explicit verification request warrants a longer wait.
+                popup = status.get("popup")
+                if (isinstance(popup, dict) and popup.get("securityRequired") is True
+                        and not item.get("confirmed") and "due" not in item):
+                    item["security_required"] = True
+                    return "Web yêu cầu xác minh"
                 return "Xác minh / Popup, nhường lượt"
         if "wait" in item:
             if test or now - item["wait"] >= PAUSE:
@@ -930,7 +941,7 @@ async def run_job(job, page, entry, folder, save_state, show, test, protect=None
         dashboard.start_job(job["key"], entry)
     try:
         reason = await watch(item, entry, save_state, show, test)
-        delay = 120
+        delay = SECURITY_RECHECK if item.get("security_required") else 120
     except (BrowserError, asyncio.TimeoutError, RuntimeError) as exc:
         if test:
             raise
@@ -951,6 +962,10 @@ async def run_job(job, page, entry, folder, save_state, show, test, protect=None
         paused = entry.get("paused", False)
         if "due" in item and not paused:
             reason = "Chờ lượt tiếp theo"
+        if item.get("security_required") and not item.get("confirmed") and "due" not in item:
+            entry["security_required"] = True
+        elif reason != "Đã dừng":
+            entry.pop("security_required", None)
         entry.update(step=reason, paused=paused)
         set_due(entry, item.get("due", time.time() + delay))
         if monitor:
