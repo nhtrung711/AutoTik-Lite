@@ -1,6 +1,6 @@
 ﻿# AutoTik Lite · nhtmod
 
-Python quản lý lịch chạy cho Follow R6.2, Tim R6 và Views R3 trên TikFollowers và TikFames. Mã trong thư mục scripts là ba userscript đi kèm. Playwright chạy chúng trong trình duyệt riêng. Máy không cần cài Violentmonkey để dùng bản này.
+Python quản lý lịch chạy cho Follow R6.2, Tim R6 và Views R3 trên TikFollowers và TikFames. Python tự ghép mã chung trong scripts/shared.js. Nếu muốn xuất ba userscript độc lập, chạy python scripts/bundle.py rồi dùng các tệp .user.js trong dist/. Playwright chạy chúng trong trình duyệt riêng. Máy không cần cài Violentmonkey để dùng bản này.
 
 ## Chạy trên Windows
 
@@ -15,7 +15,7 @@ Python quản lý lịch chạy cho Follow R6.2, Tim R6 và Views R3 trên TikFo
 
 - Mặc định một trình duyệt và một trang. Có thể đặt tối đa hai trang công việc, mỗi tên miền một trang. Các dịch vụ còn lại xếp hàng. Đặt "max_pages" thành 1 để chạy tuần tự nếu máy ít RAM.
 - Khi phát hiện thời gian chờ, chương trình dành thêm khoảng 5 giây để đọc kết quả, lưu mốc chờ và rời trang. Khi mọi tác vụ đang chờ, chương trình đóng trình duyệt và giữ tiến trình Python cùng bộ điều khiển Playwright. Tác vụ có thể chạy muộn nếu đang xếp hàng.
-- Mỗi lượt có giới hạn 720 giây, hoặc 120 giây nếu trạng thái không thay đổi. Khi chạy nền, nếu tổng thời gian ở bước chọn tài khoản đạt 120 giây qua các lần tải lại, chương trình nhường lượt cho việc khác. Khi hết thời gian mà chưa có đồng hồ, chương trình hẹn thử lại sau 120 giây. Nếu trang báo đồng hồ từ 1 giây đến 24 giờ, lịch được giữ theo đồng hồ đó cộng 2 giây. Chuyển hướng ngoài đường dẫn đã chọn sẽ dừng lần xử lý đó. Tôn trọng thời gian chờ của web. Nếu web đòi xác minh, hãy kiểm tra bằng chế độ hiện trình duyệt. Không có cơ chế vượt xác minh.
+- Mỗi lượt có giới hạn 720 giây, hoặc 120 giây nếu không có tiến triển mới. Sau 3 lần tải lại trong một lượt chạy nền, chương trình nhường lượt. Lỗi tăng và tải lại không làm mới thời gian chờ. Khi chạy nền, nếu tổng thời gian ở bước chọn tài khoản đạt 120 giây qua các lần tải lại, chương trình nhường lượt cho việc khác. Khi hết thời gian mà chưa có đồng hồ, chương trình hẹn thử lại sau 120 giây. Nếu trang báo đồng hồ từ 1 giây đến 24 giờ, lịch được giữ theo đồng hồ đó cộng 2 giây. Chuyển hướng ngoài đường dẫn đã chọn sẽ dừng lần xử lý đó. Tôn trọng thời gian chờ của web. Nếu web đòi xác minh, hãy kiểm tra bằng chế độ hiện trình duyệt. Không có cơ chế vượt xác minh.
 - Không chạy khi Windows ngủ hoặc tắt máy. Không cần sáu cửa sổ Edge. Tài nguyên sử dụng phụ thuộc web và máy. Chưa có số đo RAM bảo đảm.
 
 ## Cấu hình và dữ liệu

@@ -23,7 +23,7 @@ RUN useradd --create-home --uid 10001 runner && \
 COPY main.py coordinator.py config.json ./
 COPY scripts ./scripts
 
-RUN chmod 755 scripts && chmod 644 main.py coordinator.py config.json scripts/*.js
+RUN chmod 755 scripts && chmod 644 main.py coordinator.py config.json scripts/*.js scripts/bundle.py
 
 USER runner
 

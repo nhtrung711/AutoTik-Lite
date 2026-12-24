@@ -1,8 +1,8 @@
 # AutoTik-Lite
 
-AutoTik-Lite dùng Python 3.10+ và Playwright để quản lý ba tác vụ `follow`, `likes` và `views` trên **TikFollowers** và **TikFames**. Mỗi cặp website và tác vụ có lịch chạy riêng. Với `max_pages = 1`, mỗi tiến trình chỉ mở một trang tại một thời điểm và tự đóng trình duyệt khi tất cả tác vụ đang chờ để tiết kiệm RAM.
+AutoTik-Lite dùng Python 3.10+ và Playwright để quản lý ba tác vụ `follow`, `likes` và `views` trên **TikFollowers** và **TikFames**. Mỗi cặp website và tác vụ có lịch chạy riêng. Với `max_pages = 1`, mỗi tiến trình chỉ xử lý một tác vụ tại một thời điểm và tự đóng trình duyệt khi tất cả tác vụ đang chờ để tiết kiệm RAM.
 
-[Northflank](#northflank) · [Theo dõi qua Telegram](#theo-dõi-qua-telegram) · [Cấu hình](#cấu-hình) · [Đọc log](#đọc-log) · [Chẩn đoán popup](#chẩn-đoán-popup) · [Kiểm thử](#kiểm-thử) · [Docker Compose](#docker-compose) · [Windows](#windows)
+[Northflank](#northflank) · [Theo dõi qua Telegram](#theo-dõi-qua-telegram) · [Cấu hình](#cấu-hình) · [AdBlock](#adblock) · [Đọc log](#đọc-log) · [Chẩn đoán popup](#chẩn-đoán-popup) · [Kiểm thử](#kiểm-thử) · [Docker Compose](#docker-compose) · [Windows](#windows)
 
 ---
 
@@ -26,7 +26,7 @@ Bảng dưới đây minh họa cách chia đều 6 tác vụ (khi bật đủ 3
 | `autotik-lite` | `tikfollowers.com` | `autotik-lite` | `Website: tikfollowers.com · 3 tác vụ` |
 | `autotik-lite-2` | `tikfames.com` | `autotik-lite-2` | `Website: tikfames.com · 3 tác vụ` |
 
-> **Lưu ý:** Nếu **không đặt** `AUTOTIK_SITE`, tiến trình dùng toàn bộ danh sách `sites` trong [config.json](./config.json) (mỗi dịch vụ chạy cả 6 tác vụ). Chia theo tên miền giúp tránh chạy trùng, nhưng khi một dịch vụ dừng thì dịch vụ còn lại sẽ không tự chạy thay.
+> **Lưu ý:** Nếu **không đặt** hoặc **để trống** `AUTOTIK_SITE`, tiến trình dùng toàn bộ danh sách `sites` trong [config.json](./config.json) (mỗi dịch vụ chạy cả 6 tác vụ). Chia theo tên miền giúp tránh chạy trùng, nhưng khi một dịch vụ dừng thì dịch vụ còn lại sẽ không tự chạy thay.
 
 ### Kiểm tra nhanh sau mỗi lần triển khai
 
@@ -39,26 +39,22 @@ Bảng dưới đây minh họa cách chia đều 6 tác vụ (khi bật đủ 3
 
 ## Theo dõi qua Telegram
 
-Ứng dụng tích hợp sẵn bảng điều khiển realtime qua Telegram (dùng thư viện chuẩn, không cần cài thêm package). Mỗi dịch vụ giữ **duy nhất 1 tin nhắn cố định** và tự cập nhật tại chỗ tiến độ của tất cả tác vụ, tránh spam khung chat.
+Telegram là tùy chọn. Mỗi dịch vụ tạo một bảng điều khiển trong chat, sau đó sửa cùng tin nhắn để hiển thị tiến độ, số xác nhận, lỗi và lịch chờ. Nếu không dùng bot, hãy để cả hai biến `TG_*` chưa đặt.
 
-### Biến môi trường
+| Biến | Cách dùng |
+| --- | --- |
+| `TG_BOT_TOKEN` | Token bot từ `@BotFather`. Đặt trong phần biến bí mật của dịch vụ. |
+| `TG_CHAT_ID` | ID chat cá nhân hoặc nhóm nhận bảng. Với chat cá nhân, mở bot và nhấn **Start** trước. |
+| `SERVICE_NAME` | Tên hiển thị tùy chọn, mặc định lấy `AUTOTIK_SITE` rồi đến `AutoTik`. |
 
-Thêm các biến sau vào mục **Environment** của từng dịch vụ trên Northflank (hoặc môi trường chạy cục bộ):
+Nếu thiếu một biến Telegram hoặc giá trị chỉ gồm khoảng trắng, ứng dụng bỏ qua Telegram và tiếp tục chạy. Nếu bot báo lỗi, xem log `[TG]` trên dịch vụ. Không chia sẻ token hay ảnh chụp biến môi trường.
 
-| Biến môi trường | Bắt buộc | Mô tả |
-| --- | --- | --- |
-| `TG_BOT_TOKEN` | Có | Token bot do `@BotFather` cấp. |
-| `TG_CHAT_ID` | Có | ID tài khoản cá nhân (tra qua `@userinfobot`) hoặc ID nhóm (số âm). |
-| `SERVICE_NAME` | Không | Tên hiển thị ở tiêu đề bảng điều khiển (mặc định lấy theo `AUTOTIK_SITE`). |
+### Nhịp cập nhật và khởi động lại
 
-> **Bắt buộc:** Mở khung chat với bot vừa tạo và nhấn **Start** trước khi chạy tool, nếu không Telegram sẽ chặn bot gửi tin nhắn đầu tiên.
-
-### Cơ chế hoạt động
-
-- **Tự điều chỉnh nhịp cập nhật:** làm mới mỗi **5 giây** khi có tác vụ đang chạy (cập nhật thanh tiến độ `%`, bước hiện tại, số `OK` và `Lỗi`), và giãn ra **30 giây** khi tất cả tác vụ đang đếm ngược chờ lượt.
-- **Giữ gọn khung chat:** tin nhắn bảng điều khiển gửi ở chế độ im lặng (`disable_notification`), lưu `message_id` vào `data/tg_dashboard.json` để tái sử dụng qua các lần khởi động lại. Nếu tin nhắn bị xóa thủ công, tool sẽ tự tạo bảng mới.
-- **Cảnh báo sự cố:** khi tiến trình gặp lỗi nghiêm trọng buộc phải dừng, bot gửi thêm một tin nhắn báo động `❌` riêng có chuông.
-- **Tự xử lý giới hạn API:** tự động tạm nghỉ theo `retry_after` khi gặp HTTP `429` để không làm gián đoạn Playwright.
+- Bảng kiểm tra trạng thái mỗi 5 giây khi đang chạy và 30 giây khi chờ lịch. Sự kiện mới có thể đánh thức bảng sớm hơn. Khi nội dung giữ nguyên, bảng chỉ cập nhật lại sau khoảng 5 phút. Thời gian đếm ngược vẫn có thể thay đổi trong lúc chờ.
+- Khi Telegram trả HTTP 429, ứng dụng tôn trọng `retry_after`. Bảng được gửi im lặng. Nếu ứng dụng phải thoát vì lỗi đã xử lý, bot có thể gửi cảnh báo riêng.
+- Mỗi dịch vụ cần thư mục `/app/data` riêng và bền vững để dùng lại `tg_dashboard.json`. Khi mất tệp, đổi chat hoặc xóa tin, phiên sau có thể tạo bảng mới. Log `Không lưu được ID` cho biết cần kiểm tra quyền ghi.
+- Khi dừng bình thường, ứng dụng dành tối đa 14 giây để hoàn tất lần gửi đang chạy và cập nhật trạng thái dừng trên tin đã biết. Không tạo bảng mới chỉ để báo dừng. Nếu tiến trình bị buộc tắt hoặc Telegram mất kết nối, tin cuối có thể cũ. Kiểm tra thời điểm cập nhật trước khi kết luận dịch vụ đang chạy.
 
 ---
 
@@ -91,9 +87,21 @@ Mặc định mỗi tiến trình dùng lịch cục bộ. Nếu nhiều tiến 
 2. Đặt biến bí mật `AUTOTIK_REDIS_URL` (ưu tiên TLS `rediss://`, bật lưu bền vững và tránh tự xóa khóa khi thiếu bộ nhớ). Dự án không tự khởi tạo Redis.
 3. Khởi động lại và kiểm tra dòng `Lịch chung Redis` trong log. Nếu đã cấu hình `AUTOTIK_REDIS_URL` mà kết nối thất bại, ứng dụng sẽ dừng để tránh chạy trùng.
 
-Redis chỉ quản lý khóa và thời gian chờ; hồ sơ trình duyệt, số lần xác nhận và trạng thái tạm dừng vẫn thuộc từng tiến trình. Xem thêm tại [coordinator.py](./coordinator.py).
+Redis chỉ quản lý khóa và thời gian chờ. Hồ sơ trình duyệt, số lần xác nhận và trạng thái tạm dừng vẫn thuộc từng tiến trình. Xem thêm tại [coordinator.py](./coordinator.py).
 
 ---
+
+## AdBlock
+
+Đặt `AUTOTIK_ADBLOCK` trong **Environment** của Northflank hoặc môi trường Docker Compose.
+
+| Giá trị | Phạm vi |
+| --- | --- |
+| `safe` (mặc định) | Danh sách tên miền quảng cáo cơ bản và các tên miền con. |
+| `strict` | Mở rộng danh sách. Một số tài nguyên hợp lệ có thể bị ảnh hưởng. |
+| `off` | Tắt bộ lọc của ứng dụng. |
+
+Bộ lọc dùng quy tắc của Chromium để cho phép trình duyệt tận dụng cache HTTP. AdBlock chỉ đóng tab con có địa chỉ thuộc danh sách chặn. Log chỉ ghi tên miền khớp. Hộp thoại nằm trong nội dung trang được xử lý riêng theo [quy tắc popup](#chẩn-đoán-popup). Không có chức năng tự xem quảng cáo hay tự giải xác minh.
 
 ## Đọc log
 
@@ -104,15 +112,16 @@ Redis chỉ quản lý khóa và thời gian chờ; hồ sơ trình duyệt, s�
 | `Xác nhận 0` | Chưa ghi nhận lượt thành công nào trong dữ liệu hiện có của tác vụ và mục tiêu này. |
 | `Xác nhận` tăng | Website báo thêm một lượt thành công (không đo trực tiếp biến động trên TikTok). |
 | `Chờ lượt tiếp theo` | Đã lưu mốc đến hạn và nhường trang. Xem trường `next` trong `data/status.json` khi không có log mới. |
-| `Xác minh / Popup, nhường lượt · 120s` | Chỉ tác vụ gặp popup bị hẹn lại; tác vụ khác vẫn chạy bình thường nếu đến hạn. |
+| `Xác minh / Popup, nhường lượt · 120s` | Chỉ tác vụ gặp popup bị hẹn lại. Tác vụ khác vẫn chạy bình thường nếu đến hạn. |
 | `Lỗi chọn` hoặc `Lỗi tải` lặp lại | Kiểm tra tệp gần nhất (ví dụ `data/tikfames.com-likes.json`) để xem tối đa 100 sự kiện. |
 | `[TG] Lỗi HTTP` / `[TG] Không gửi được` | Lỗi kết nối tới Telegram API (kiểm tra lại `TG_BOT_TOKEN`, `TG_CHAT_ID` hoặc mạng). Không ảnh hưởng luồng chạy chính. |
 
 ### Quy tắc thời gian chờ
 
 - Đồng hồ website (từ 1 giây đến 24 giờ) được cộng thêm 2 giây dự phòng; mốc đã lưu vẫn giữ hiệu lực ngay cả khi đồng hồ biến mất.
-- Nếu trang không có trạng thái nhận diện được quá 20 giây (`Trang đứng yên không rõ trạng thái`), ứng dụng tải lại ngay mà không đợi đủ 10 lỗi liên tiếp. Dòng `Đã tải lại trang · Tổng` ghi nhận số lần tải lại.
-- Giới hạn mỗi lượt là **720 giây** tổng thời gian, hoặc **120 giây** không đổi trạng thái. Ở chế độ nền, bước chọn tài khoản có giới hạn cộng dồn **120 giây** qua các lần tải lại.
+- Nếu trang không có trạng thái nhận diện được quá 20 giây (`Trang đứng yên không rõ trạng thái`), ứng dụng tải lại ngay mà không đợi đủ 10 lỗi liên tiếp. Log `Đã tải lại trang · Tổng … · Trong lượt …` phân biệt tổng tích lũy và số lần của lượt hiện tại.
+- Giới hạn mỗi lượt là **720 giây** tổng thời gian, hoặc **120 giây** chưa có tiến triển mới. Chỉ bước mới, tỷ lệ cao hơn trong cùng bước hoặc số xác nhận tăng mới được tính. Số lỗi tăng, tải lại và quét lại đến mức cũ không kéo dài giới hạn này. Ở chế độ nền, bước chọn tài khoản có giới hạn cộng dồn **120 giây** qua các lần tải lại.
+- Sau **3 lần tải lại trong cùng một lượt chạy nền**, tác vụ nhường trang cho việc khác. Nếu chưa có lịch của website, ứng dụng hẹn lại sau 120 giây. Chế độ `--show` giữ thao tác tải lại thủ công.
 - Khi gặp popup ở chế độ nền, tác vụ nhường lượt ngay và giữ lịch có sẵn từ website (hoặc hẹn lại sau **120 giây** nếu chưa có lịch).
 - Trạng thái tạm dừng được lưu qua các lần khởi động lại nếu giữ nguyên thư mục `data/`. Dùng `--show` với cùng thư mục để tiếp tục thủ công.
 
@@ -120,7 +129,7 @@ Redis chỉ quản lý khóa và thời gian chờ; hồ sơ trình duyệt, s�
 
 ## Chẩn đoán popup
 
-Tìm `[POPUP]` trong **Logs**. Dòng `Có hộp thoại` cho biết có hộp thoại xuất hiện trên trang; dòng `Không thấy hộp thoại · Cụm chữ trên trang = security check` chỉ báo có cụm chữ trùng khớp, chưa đủ để kết luận IP bị chặn.
+Tìm `[POPUP]` trong **Logs**. Dòng `Có hộp thoại` cho biết có hộp thoại xuất hiện trên trang. Dòng `Không thấy hộp thoại · Cụm chữ trên trang = security check` chỉ báo có cụm chữ trùng khớp, chưa đủ để kết luận IP bị chặn.
 
 Trong **Shell** của dịch vụ Northflank, đọc bản ghi gần nhất của từng tác vụ bằng lệnh:
 
@@ -128,7 +137,7 @@ Trong **Shell** của dịch vụ Northflank, đọc bản ghi gần nhất củ
 cat /app/data/popups/*.json
 ```
 
-Kiểm tra các trường `time`, `task`, `reason` và `excerpt`. Ví dụ, cụm `Unlock more content` kèm `View a short ad` cho thấy trang yêu cầu xem quảng cáo để tiếp tục. Mỗi cặp website và tác vụ chỉ lưu bản mới nhất; đoạn trích tối đa 180 ký tự và tự ẩn khi gặp biểu mẫu hoặc nội dung nhạy cảm. Ứng dụng không chụp màn hình.
+Kiểm tra các trường `time`, `task`, `reason` và `excerpt`. Ví dụ, cụm `Unlock more content` kèm `View a short ad` cho thấy trang yêu cầu xem quảng cáo để tiếp tục. Mỗi cặp website và tác vụ chỉ lưu bản mới nhất. Đoạn trích tối đa 180 ký tự và tự ẩn khi gặp biểu mẫu hoặc nội dung nhạy cảm. Ứng dụng không chụp màn hình.
 
 ---
 
@@ -144,7 +153,17 @@ python -m unittest discover -s tests -v
 - Lệnh đầu chạy trên trang mô phỏng với thư mục tạm, không gửi yêu cầu thật tới website và không gửi tin nhắn Telegram.
 - Lệnh thứ hai chạy [bộ kiểm thử](./tests). Bài tích hợp Redis cần biến `TEST_REDIS_URL` trỏ tới cơ sở dữ liệu thử nghiệm riêng.
 
-**Mốc kiểm thử [6973a37](https://github.com/nhtrung711/AutoTik-Lite/commit/6973a37df531868a2e6bc6736776fd8e773bf5f4)** đã đạt 6 trang mô phỏng và 15 bài kiểm thử (gồm cả Redis). Kết quả này chưa xác nhận mức RAM thực tế trên Northflank hay khả năng hoàn tất tác vụ trên website thật.
+Bộ kiểm thử có **30 bài** khi bật Redis thử nghiệm. Các bài kiểm tra bao gồm nhường lượt, lưu thời hạn, khôi phục trạng thái, đồng bộ Redis, Telegram giả lập và kiểm tra cache bằng Chromium trên máy cục bộ. `--test` dùng trình mô phỏng riêng và tắt AdBlock. Kết quả ngoại tuyến không đo giới hạn CPU, RAM hay hoạt động của trang thật.
+
+### Dùng script riêng
+
+Khi chạy qua Python hoặc Docker, ứng dụng tự ghép mã từ [shared.js](./scripts/shared.js) vào ba script. Nếu cần tệp độc lập cho trình quản lý userscript, chạy lệnh sau từ thư mục gốc.
+
+```sh
+python scripts/bundle.py
+```
+
+Dùng `dist/follow.user.js`, `dist/likes.user.js` và `dist/views.user.js`. Các tệp trong `scripts/` là mã nguồn cần ghép. Không mở đồng thời nhiều phiên với cùng mục tiêu nếu chưa có lịch chung.
 
 ---
 
@@ -158,7 +177,9 @@ docker compose ps
 docker compose logs -f --tail=100
 ```
 
-Nhấn `Ctrl+C` để thoát màn hình log (container vẫn chạy nền). Để kiểm tra popup gần đây:
+Compose chuyển các biến tùy chọn `AUTOTIK_SITE`, `AUTOTIK_ADBLOCK`, `AUTOTIK_REDIS_URL`, `SERVICE_NAME`, `TG_BOT_TOKEN` và `TG_CHAT_ID` từ môi trường hoặc tệp `.env` cục bộ. Sau khi sửa biến, chạy `docker compose up -d --force-recreate`. Không đưa `.env` vào Git.
+
+Nhấn `Ctrl+C` để thoát màn hình log. Container vẫn chạy nền. Dùng hai lệnh sau để kiểm tra popup gần đây.
 
 ```sh
 docker compose logs --since=30m | grep -F '[POPUP]'

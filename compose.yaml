@@ -5,6 +5,11 @@ services:
     init: true
     environment:
       - AUTOTIK_REDIS_URL
+      - AUTOTIK_SITE
+      - AUTOTIK_ADBLOCK
+      - SERVICE_NAME
+      - TG_BOT_TOKEN
+      - TG_CHAT_ID
     shm_size: 512mb
     stop_signal: SIGINT
     stop_grace_period: 40s

@@ -28,11 +28,11 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
 
     def test_stalled_and_retrying(self):
         item = dict(start=0, changed=0)
-        for n in range(11):
-            main.observe(item, {}, snapshot(errors=n), n * 25, 1000 + n * 25)
-            self.assertFalse(main.expired(item, n * 25, False))
-        main.observe(item, {}, snapshot(errors=10), 370, 1370)
-        self.assertTrue(main.expired(item, 370, False))
+        for n in range(6):
+            status = dict(snapshot(errors=n), reloads=n, step="Tải lại trang" if n%2 else "Đang quét video")
+            main.observe(item, {}, status, n * 25, 1000 + n * 25)
+            self.assertEqual(main.expired(item, n * 25, False), n * 25 >= 120)
+        self.assertEqual(item["turn_reloads"], 5)
         self.assertTrue(main.expired(dict(start=0, changed=719), 720, False))
 
     def test_deadline_survives_missing_timer(self):
@@ -73,3 +73,46 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
         page.close.assert_awaited_once()
         self.assertIn("không phản hồi", entry["step"])
         self.assertGreater(entry["due"], main.time.time() + 115)
+
+    def test_progress_survives_rescanning(self):
+        item = dict(start=0, changed=0)
+        for now, pct in [(0, 40), (60, 41), (90, 5), (140, 41)]:
+            main.observe(item, {}, dict(snapshot(), metric=f"{pct}%"), now, now)
+        self.assertEqual(item["changed"], 60)
+        self.assertTrue(main.expired(item, 180, False))
+        main.observe(item, {}, snapshot(ok=1), 181, 181)
+        self.assertEqual(item["changed"], 181)
+
+    async def test_reload_limit_and_timer_precedence(self):
+        jobs = main.jobs(main.load_config())
+        job = jobs[0]
+        for show, timer in [(False, False), (False, True), (True, False)]:
+            with self.subTest(show=show, timer=timer), tempfile.TemporaryDirectory() as tmp:
+                states = [dict(snapshot(), reloads=n) for n in (9, 10, 11, 12)]
+                if timer:
+                    states[-1]["seconds"] = 900
+                if show:
+                    states.append(snapshot(900))
+                page = Mock(is_closed=Mock(return_value=False), goto=AsyncMock())
+                data = {j["key"]: {"due": 0} for j in jobs}
+                entry = data[job["key"]]
+                with patch.object(main, "read", AsyncMock(side_effect=states + [states[-1]])), \
+                        patch.object(main, "PAUSE", 0), patch.object(main, "log"), \
+                        patch.object(main, "asyncio", Mock(sleep=AsyncMock())):
+                    await main.run_job(job, page, entry, Path(tmp), Mock(), show, False)
+                if timer or show:
+                    self.assertEqual(entry["step"], "Chờ lượt tiếp theo")
+                    self.assertGreater(entry["due"], main.time.time()+900)
+                else:
+                    self.assertIn("nhường lượt", entry["step"])
+                    self.assertGreater(entry["due"], main.time.time()+115)
+                self.assertEqual(main.eligible(jobs, data, {}, 1, main.time.time()), jobs[1:2])
+
+    def test_shared_code_expansion(self):
+        cfg = main.load_config()
+        for service in main.PATHS:
+            script = main.source(service, cfg)
+            self.assertNotIn("// @shared", script)
+            for fn in ("schedule", "loadStepErrors", "reloadPage", "setStep"):
+                self.assertEqual(script.count("function " + fn + "("), 1)
+            self.assertEqual(script.count("Trang đứng yên không rõ trạng thái"), 1)

@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import sys
+import signal
 import tempfile
 import time
 import urllib.error
@@ -15,6 +16,7 @@ from datetime import datetime
 from contextlib import contextmanager, suppress
 
 from coordinator import connect
+from scripts.bundle import assemble
 from playwright.async_api import async_playwright, Error as BrowserError
 
 ROOT = Path(__file__).resolve().parent
@@ -26,6 +28,7 @@ PATHS = {
 }
 PAUSE = 5
 IDLE_LIMIT = 120
+MAX_TURN_RELOADS = 3
 HARD_LIMIT = 720
 READ_LIMIT = 15
 MAX_WAIT_SECONDS = 24 * 3600
@@ -34,6 +37,8 @@ FIELDS = ("step", "metric", "ok", "errors", "last", "alert", "info", "reloads")
 TG_ACTIVE_INTERVAL = 5.0
 TG_IDLE_INTERVAL = 30.0
 TG_MIN_GAP = 2.0
+TG_HEARTBEAT = 300.0
+TG_STOP_TIMEOUT = 14.0
 _tg_blocked_until = 0.0
 
 AD_DOMAINS_SAFE = (
@@ -60,35 +65,76 @@ def _adblock_mode():
         return "off"
     return "strict" if mode == "strict" else "safe"
 
-async def setup_adblock(ctx):
+def ad_domains():
     mode = _adblock_mode()
     if mode == "off":
+        return ()
+    return AD_DOMAINS_STRICT if mode == "strict" else AD_DOMAINS_SAFE
+
+
+async def filter_page(page, domains):
+    # Block in Chromium before DNS/proxy resolution. Avoid routing every request
+    # through Python: Playwright routing disables the HTTP cache for all pages.
+    session = await page.context.new_cdp_session(page)
+    await session.send("Network.enable")
+    patterns = [{"urlPattern": f"*://{prefix}{domain}:*/*", "block": True}
+                for domain in domains for prefix in ("", "*.")]
+    # Older Edge versions only support the URL glob list.
+    globs = [f"{scheme}://{prefix}{domain}{port}/*" for domain in domains
+             for scheme in ("http", "https") for prefix in ("", "*.") for port in ("", ":*")]
+    await session.send("Network.setBlockedURLs", {"urlPatterns": patterns, "urls": globs})
+
+
+def blocked_domain(url, domains):
+    try:
+        parsed = urlparse(url)
+        if parsed.scheme not in ("http", "https"):
+            return None
+        host = (parsed.hostname or "").rstrip(".").lower()
+    except ValueError:
+        return None
+    return next((d for d in domains if host == d or host.endswith("." + d)), None)
+
+
+async def check_popup(page, domains):
+    # Check again after awaiting opener: the popup may have navigated since then.
+    if not blocked_domain(page.url, domains):
         return
-    blocked = AD_DOMAINS_STRICT if mode == "strict" else AD_DOMAINS_SAFE
-
-    async def handle_route(route):
-        host = (urlparse(route.request.url).hostname or "").lower()
-        if host and any(host == d or host.endswith("." + d) for d in blocked):
-            await route.abort()
+    with suppress(BrowserError):
+        if await page.opener() is None or page.is_closed():
             return
-        await route.continue_()
+        domain = blocked_domain(page.url, domains)
+        if domain:
+            await page.close()
+            log("[ADBLOCK] Đóng tab quảng cáo:", domain)
 
-    await ctx.route("**/*", handle_route)
 
-    def on_page(p):
-        async def _close_popup():
-            try:
-                if await p.opener() is not None and not p.is_closed():
-                    log("[ADBLOCK] Đóng tab popup:", (p.url or "about:blank")[:80])
-                    await p.close()
-            except Exception:
-                pass
-        asyncio.create_task(_close_popup())
-
+def watch_popups(ctx, domains):
+    async def on_page(page):
+        async def on_navigation(frame):
+            if frame == page.main_frame:
+                await check_popup(page, domains)
+        page.on("framenavigated", on_navigation)
+        await check_popup(page, domains)
+        with suppress(BrowserError):
+            if not page.is_closed() and await page.opener() is not None:
+                await filter_page(page, domains)
     ctx.on("page", on_page)
 
+
 def _tg_service_name():
-    return (os.getenv("SERVICE_NAME") or os.getenv("AUTOTIK_SITE") or "AutoTik").strip()
+    return (os.getenv("SERVICE_NAME", "").strip() or os.getenv("AUTOTIK_SITE", "").strip() or "AutoTik")[:80]
+
+
+def telegram_enabled():
+    token = os.getenv("TG_BOT_TOKEN", "")
+    chat = os.getenv("TG_CHAT_ID", "")
+    if token.strip() and chat.strip():
+        return True
+    if token or chat:
+        log("[TG] Cấu hình thiếu hoặc trống, tắt Telegram cho phiên này")
+    return False
+
 
 def _tg_call_sync(method, payload):
     global _tg_blocked_until
@@ -117,9 +163,10 @@ def _tg_call_sync(method, payload):
         if exc.code == 429:
             try:
                 retry = json.loads(err_body).get("parameters", {}).get("retry_after", 5)
-            except Exception:
+                retry = int(retry)
+            except (ValueError, TypeError, AttributeError, OverflowError):
                 retry = 5
-            _tg_blocked_until = time.monotonic() + max(1, int(retry)) + 1
+            _tg_blocked_until = time.monotonic() + max(1, retry) + 1
             return "retry", None
         if exc.code == 400 and "message is not modified" in low:
             return "unchanged", None
@@ -127,10 +174,10 @@ def _tg_call_sync(method, payload):
             "message to edit not found", "message_id_invalid", "message can't be edited"
         )):
             return "missing", None
-        log("[TG] Lỗi HTTP", exc.code, err_body[:100])
+        log("[TG] Lỗi HTTP", exc.code)
         return "error", None
     except Exception as exc:
-        log("[TG] Không gửi được:", type(exc).__name__, str(exc)[:100])
+        log("[TG] Không gửi được:", type(exc).__name__)
         return "error", None
 
 def send_telegram_sync(message, silent=False):
@@ -164,6 +211,8 @@ class TelegramDashboard:
         self.msg_id = self._load_msg_id()
         self.last_text = None
         self.last_attempt = 0.0
+        self.last_sent = 0.0
+        self.stopping = False
         self.wake = asyncio.Event()
 
     def _load_msg_id(self):
@@ -179,8 +228,8 @@ class TelegramDashboard:
     def _save_msg_id(self):
         try:
             save(self.state_path, {"chat_id": self.chat_id, "message_id": self.msg_id})
-        except OSError:
-            pass
+        except OSError as exc:
+            log("[TG] Không lưu được ID bảng điều khiển:", type(exc).__name__)
 
     def start_job(self, key, entry):
         entry["step"] = "Mở trang"
@@ -243,54 +292,72 @@ class TelegramDashboard:
                 lines.append(f"{icon} {label} · {step[:45]} ({wait_str})")
                 lines.append(f"   OK: {ok} · Lỗi: {errors}")
 
-        lines.append("")
-        lines.append(f"Cập nhật: {datetime.now().strftime('%H:%M:%S')}")
         return "\n".join(lines)
 
     async def push(self, stopped=False):
-        if not os.getenv("TG_BOT_TOKEN") or not self.chat_id:
-            return
         self.wake.clear()
-        text = self.render(stopped=stopped)
-        if text == self.last_text:
-            self.last_attempt = time.monotonic()
+        if not os.getenv("TG_BOT_TOKEN", "").strip() or not self.chat_id:
             return
-        self.last_attempt = time.monotonic()
+        now = time.monotonic()
+        self.last_attempt = now
+        content = self.render(stopped=stopped)
+        if content == self.last_text and now - self.last_sent < TG_HEARTBEAT:
+            return
+        text = content + "\n\nCập nhật: " + datetime.now().strftime("%H:%M:%S")
         if self.msg_id is not None:
             status, _ = await asyncio.to_thread(_tg_call_sync, "editMessageText", {
-                "message_id": self.msg_id,
-                "text": text,
+                "message_id": self.msg_id, "text": text,
             })
             if status in ("ok", "unchanged"):
-                self.last_text = text
+                self.last_text, self.last_sent = content, now
                 return
             if status != "missing":
                 return
             self.msg_id = None
+        # A stopped dashboard should only edit a known message, never create one.
+        if stopped or self.stopping:
+            return
         status, res = await asyncio.to_thread(_tg_call_sync, "sendMessage", {
-            "text": text,
-            "disable_notification": True,
+            "text": text, "disable_notification": True,
         })
         if status == "ok":
             mid = (res or {}).get("result", {}).get("message_id")
             if isinstance(mid, int):
                 self.msg_id = mid
                 self._save_msg_id()
-            self.last_text = text
+                self.last_text, self.last_sent = content, now
 
     async def loop(self):
-        await self.push()
+        if not self.chat_id or not os.getenv("TG_BOT_TOKEN", "").strip():
+            return
+        # One writer owns all sends, including the final edit during shutdown.
         while True:
-            interval = TG_ACTIVE_INTERVAL if self.active else TG_IDLE_INTERVAL
-            wait_for = max(0.5, interval - (time.monotonic() - self.last_attempt))
+            final = self.stopping
             try:
-                await asyncio.wait_for(self.wake.wait(), timeout=wait_for)
-                gap = TG_MIN_GAP - (time.monotonic() - self.last_attempt)
-                if gap > 0:
-                    await asyncio.sleep(gap)
+                await self.push(stopped=final)
+            except Exception as exc:
+                log("[TG] Không cập nhật được bảng:", type(exc).__name__)
+            if final:
+                return
+            if self.stopping:
+                continue
+            interval = TG_ACTIVE_INTERVAL if self.active else TG_IDLE_INTERVAL
+            try:
+                await asyncio.wait_for(self.wake.wait(), timeout=interval)
             except asyncio.TimeoutError:
                 pass
-            await self.push()
+            gap = TG_MIN_GAP - (time.monotonic() - self.last_attempt)
+            if gap > 0 and not self.stopping:
+                await asyncio.sleep(gap)
+
+    async def shutdown(self, task):
+        self.stopping = True
+        self.wake.set()
+        try:
+            await asyncio.wait_for(task, TG_STOP_TIMEOUT)
+        except asyncio.TimeoutError:
+            log("[TG] Hết giờ đóng bảng điều khiển")
+
 
 def save(path, data):
     tmp = path.with_suffix(".tmp")
@@ -324,9 +391,8 @@ def load_config():
     if not cfg["services"] or not cfg["sites"] or not set(cfg["services"]) <= PATHS.keys() or not set(cfg["sites"]) <= set(SITES):
         raise ValueError("Kiểm tra services và sites trong config.json.")
     # Mỗi tiến trình có thể chỉ chạy một trong các website đã bật.
-    site = os.getenv("AUTOTIK_SITE")
-    if site is not None:
-        site = site.strip().lower()
+    site = (os.getenv("AUTOTIK_SITE") or "").strip().lower()
+    if site:
         if site not in cfg["sites"]:
             raise ValueError("AUTOTIK_SITE phải là một tên miền đã bật trong config.json: "
                              + ", ".join(cfg["sites"]))
@@ -383,7 +449,7 @@ BRIDGE = r"""
     }});
 """
 def source(service, cfg):
-    src = (ROOT/"scripts"/(service+".js")).read_text(encoding="utf-8-sig")
+    src = assemble(service)
     marker = "    if (document.body) start();"
     if src.count(marker)!=1:
         raise ValueError("Phiên bản script chưa tương thích: "+service)
@@ -449,6 +515,13 @@ async def launch(pw, cfg, folder, show=False, test=False):
                     reduced_motion="reduce",
                     args=["--num-raster-threads=1", "--js-flags=--optimize-for-size",
                           "--disable-smooth-scrolling", "--mute-audio", "--disable-gpu"])
+    domains = () if test else ad_domains()
+    if domains:
+        # Network.setBlockedURLs covers resources, not top-level navigations.
+        # Apply the deny list to direct hostname lookups too.
+        rules = ",".join(f"MAP {prefix}{domain} ~NOTFOUND"
+                         for domain in domains for prefix in ("", "*."))
+        opts.setdefault("args", []).append("--host-resolver-rules=" + rules)
     if test:
         opts["offline"]=True
     ctx=await pw.chromium.launch_persistent_context(str(folder/"browser"), **opts)
@@ -461,8 +534,14 @@ async def launch(pw, cfg, folder, show=False, test=False):
             else:
                 await route.abort()
         await ctx.route("**/*",mock)
-    else:
-        await setup_adblock(ctx)
+    elif domains:
+        watch_popups(ctx, domains)
+        try:
+            for page in ctx.pages:
+                await filter_page(page, domains)
+        except BrowserError:
+            await ctx.close()
+            raise
     return ctx
 
 def check_location(page, job):
@@ -487,9 +566,24 @@ def set_due(entry, due):
 
 def observe(item, entry, status, now, wall):
     """Lưu giờ hẹn ngay khi thấy đồng hồ. Chỉ script có thể xác nhận biên nhận."""
-    progress = tuple(status.get(k) for k in ("step", "metric", "errors", "reloads", "ok"))
-    if progress != item.get("progress"):
-        item.update(progress=progress, changed=now)
+    # Do not renew the idle timeout when the same steps repeat after a reload.
+    step = status["step"]
+    seen = item.setdefault("milestones", {})
+    pct = re.search(r"(?<!\d)(\d{1,3})%", status.get("metric") or "")
+    progress = min(100, int(pct[1])) if pct else 0
+    if step != "Tải lại trang" and progress > seen.get(step, -1):
+        seen[step] = progress
+        item["changed"] = now
+    ok = status.get("ok") or 0
+    if ok > item.get("best_ok", 0):
+        item["changed"] = now
+        item["best_ok"] = ok
+    reloads = status.get("reloads")
+    if isinstance(reloads, int):
+        previous = item.get("last_reloads", reloads)
+        item["last_reloads"] = reloads
+        if reloads > previous:
+            item["turn_reloads"] = item.get("turn_reloads", 0) + reloads - previous
     # Count time spent choosing across reloads, without counting scan time.
     if item.get("choosing"):
         item["choose_time"] = item.get("choose_time", 0) + now - item["observed"]
@@ -515,7 +609,6 @@ def observe(item, entry, status, now, wall):
 
 
 def expired(item, now, test):
-    # Cho script đủ thời gian xử lý 10 lỗi cùng bước và tải lại.
     return (now - item["start"] >= (22 if test else HARD_LIMIT)
             or now - item["changed"] >= IDLE_LIMIT)
 
@@ -576,12 +669,11 @@ async def watch(item, entry, save_state, show, test):
                     item["popup_logged"] = True
             else:
                 item["popup_logged"] = False
-            reloads = status.get("reloads")
-            if isinstance(reloads, int):
-                if reloads > item.get("last_reloads", reloads):
-                    log(job["key"], "Đã tải lại trang · Tổng", reloads)
-                item["last_reloads"] = reloads
+            before = item.get("turn_reloads", 0)
             if observe(item, entry, status, now, time.time()):
+                if item.get("turn_reloads", 0) > before:
+                    log(job["key"], "Đã tải lại trang · Tổng", status["reloads"],
+                        "· Trong lượt", item["turn_reloads"])
                 save_state()
                 warning = status.get("warning") if status["alert"] else ""
                 log(job["key"], status["step"], status["metric"], "· Xác nhận",
@@ -599,12 +691,14 @@ async def watch(item, entry, save_state, show, test):
         if "wait" in item:
             if test or now - item["wait"] >= PAUSE:
                 return "Chờ lượt tiếp theo"
+        elif not show and item.get("turn_reloads", 0) >= MAX_TURN_RELOADS:
+            return "Đã tải lại quá nhiều lần, nhường lượt"
         elif not show and item.get("choosing") and item.get("choose_time", 0) >= CHOOSE_LIMIT:
             return "Chọn tài khoản quá lâu, nhường lượt"
         elif expired(item, now, test):
             if test:
                 raise AssertionError("Hết giờ kiểm tra " + job["key"])
-            return "Quá thời gian tại bước " + entry.get("step", "mở trang")
+            return "Quá thời gian tại bước " + entry.get("step", "mở trang") + ", nhường lượt"
         await asyncio.sleep(0.4 if test else 1.5)
     return "Trang đã đóng"
 
@@ -684,7 +778,7 @@ async def coordinated_job(schedule, lease, job, page, entry, folder, save_state,
 
 async def run(pw, cfg, folder, show=False, test=False, schedule=None):
     queue = jobs(cfg, show)
-    log("Website:", ", ".join(cfg["sites"]), "·", len(queue), "tác vụ · AdBlock:", _adblock_mode())
+    log("Website:", ", ".join(cfg["sites"]), "·", len(queue), "tác vụ · AdBlock:", "off (test)" if test else _adblock_mode())
     state_file = folder / "status.json"
     data = json.loads(state_file.read_text(encoding="utf8")) if state_file.exists() else {}
     for j in queue:
@@ -699,13 +793,14 @@ async def run(pw, cfg, folder, show=False, test=False, schedule=None):
 
     dashboard = None
     tg_task = None
-    if not test and os.getenv("TG_BOT_TOKEN") and os.getenv("TG_CHAT_ID"):
+    if not test and telegram_enabled():
         dashboard = TelegramDashboard(folder, cfg["sites"], queue, data)
         tg_task = asyncio.create_task(dashboard.loop())
 
     busy = {}
     ctx = None
     peak = 0
+    worker_pages = []
     try:
         while True:
             if (folder / "STOP").exists():
@@ -729,10 +824,15 @@ async def run(pw, cfg, folder, show=False, test=False, schedule=None):
                         continue
                 if ctx is None:
                     ctx = await launch(pw, cfg, folder, show, test)
+                    worker_pages = list(ctx.pages)
                 used = {page for page, task in busy.values()}
-                page = next((p for p in ctx.pages if p not in used and p.url == "about:blank"), None)
+                worker_pages = [p for p in worker_pages if not p.is_closed()]
+                page = next((p for p in worker_pages if p not in used and p.url == "about:blank"), None)
                 if page is None:
                     page = await ctx.new_page()
+                    if not test and ad_domains():
+                        await filter_page(page, ad_domains())
+                    worker_pages.append(page)
                 page.set_default_timeout(12000)
                 args = (job, page, data[job["key"]], folder, save_state, show)
                 if lease is not None:
@@ -772,21 +872,20 @@ async def run(pw, cfg, folder, show=False, test=False, schedule=None):
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         if tg_task:
-            tg_task.cancel()
-            with suppress(asyncio.CancelledError):
-                await tg_task
-            with suppress(Exception):
-                await asyncio.wait_for(dashboard.push(stopped=True), 5)
+            await dashboard.shutdown(tg_task)
         if ctx:
             await asyncio.wait_for(ctx.close(), 15)
 
 
-async def main():
-    parser=argparse.ArgumentParser()
-    parser.add_argument("--test",action="store_true",help="Kiểm tra bằng trang giả lập ngoại tuyến")
-    parser.add_argument("--show",action="store_true",help="Hiện trình duyệt khi đến lịch chạy")
-    args=parser.parse_args()
+async def main(args):
     cfg=load_config()
+    if sys.platform == "linux" and not args.test:
+        loop = asyncio.get_running_loop()
+        loop.add_signal_handler(signal.SIGTERM, asyncio.current_task().cancel)
+    await run_app(args, cfg)
+
+
+async def run_app(args, cfg):
     if sys.platform == "linux" and not args.show:
         os.environ.setdefault("MALLOC_ARENA_MAX", "2")
     async with async_playwright() as pw:
@@ -806,11 +905,16 @@ async def main():
 if __name__=="__main__":
     if hasattr(sys.stdout,"reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8",errors="replace")
+    parser=argparse.ArgumentParser()
+    parser.add_argument("--test",action="store_true",help="Kiểm tra bằng trang giả lập ngoại tuyến")
+    parser.add_argument("--show",action="store_true",help="Hiện trình duyệt khi đến lịch chạy")
+    args=parser.parse_args()
     try:
-        asyncio.run(main())
-    except KeyboardInterrupt:
+        asyncio.run(main(args))
+    except (KeyboardInterrupt, asyncio.CancelledError):
         log("Đã dừng")
     except (BrowserError,ValueError,OSError,RuntimeError,KeyError,ScheduleError) as err:
         log("Không thể chạy:",err)
-        send_telegram_sync(f"❌ Tool dừng do lỗi: {err}")
+        if not args.test and telegram_enabled():
+            send_telegram_sync(f"❌ Tool dừng do lỗi: {type(err).__name__}. Xem log dịch vụ.")
         sys.exit(1)

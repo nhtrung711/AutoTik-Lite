@@ -7,3 +7,5 @@
 !main.py
 
 !coordinator.py
+scripts/__pycache__/
+scripts/*.pyc
