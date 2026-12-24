@@ -99,6 +99,7 @@ class Channels:
         self.ram_warned = False
         self.failing = set()
         self.verifying = set()
+        self.cf_sent = {}
         self.previous = None
         self.log_retry = 0
         self.stop = asyncio.Event()
@@ -165,7 +166,8 @@ class Channels:
         if failed - self.failing:
             messages.append("⚠️ Lượt lỗi · " + ", ".join(sorted(failed - self.failing)))
         # Keep the flag between polls and during a recheck. Rearm after recovery.
-        checks = {k for k in self.monitor.since if self.board.data[k].get("security_required")}
+        checks = {k for k in self.monitor.since if self.board.data[k].get("security_required")
+                  and not self.board.data[k].get("cf_notice")}
         self.verifying.intersection_update(checks)
         if checks - self.verifying:
             messages.append("🔐 Web yêu cầu xác minh · " + ", ".join(sorted(checks - self.verifying))
@@ -175,14 +177,35 @@ class Channels:
             self.failing = failed
             self.verifying = checks
 
+    async def cloudflare(self):
+        # A fast notification loop is independent of the 30s resource sampling interval.
+        notices = {k: self.board.data[k].get("cf_notice") for k in self.monitor.since}
+        current = {k: v for k, v in notices.items() if v in ("manual", "timeout")}
+        self.cf_sent = {k: v for k, v in self.cf_sent.items() if k in current}
+        pending = {k: v for k, v in current.items() if k not in self.cf_sent
+                   or (v == "manual" and self.cf_sent[k] == "timeout")}
+        if not pending:
+            return
+        hook = self.hooks.get("alerts", self.primary)
+        if time.monotonic() < hook.retry_at:
+            return
+        lines = [f"**{self.name}** · Cloudflare"]
+        for key, mode in sorted(pending.items()):
+            detail = "Cần xác minh thủ công" if mode == "manual" else "Chưa thấy xác minh hoàn tất sau 90 giây"
+            lines.append(f"🔐 **{key}** · {detail}")
+        lines.append("Kiểm tra trong chính trình duyệt đang chạy tác vụ. Không gửi mã xác minh qua Discord.")
+        if await asyncio.to_thread(hook.send, "\n".join(lines), 0xFEE75C, alert=True):
+            self.cf_sent.update(pending)
+
     async def loop(self, role):
-        action = {"daily": self.report, "alerts": self.alerts, "logs": self.events}[role]
+        action = {"daily": self.report, "alerts": self.alerts, "logs": self.events,
+                  "cloudflare": self.cloudflare}[role]
         while not self.stop.is_set():
             try:
                 await action()
             except Exception as exc:
                 self.primary.log("[Discord]", role, type(exc).__name__)
-            delay = 30
+            delay = 3 if role == "cloudflare" else 30
             if role == "daily":
                 now = datetime.now()
                 midnight = (now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)

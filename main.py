@@ -35,6 +35,7 @@ PATHS = {
 PAUSE = 5
 IDLE_LIMIT = 120
 SECURITY_RECHECK = 15 * 60
+CLOUDFLARE_WAIT = 90
 MAX_TURN_RELOADS = 3
 HARD_LIMIT = 720
 READ_LIMIT = 15
@@ -633,7 +634,14 @@ BRIDGE = r"""
             };
         } catch { /* Diagnostics must never block yielding the page. */ }
     }
-    Object.defineProperty(window,'__autotikLiteRead',{value: (saveNow) => {
+    Object.defineProperty(window,'__autotikLiteRead',{value: (saveNow, verificationState) => {
+        if (!saveNow) {
+            sampleCloudflare(verificationState || '');
+            if (active && !idle()) {
+                const waiting = !!cfPause;
+                if (holdCloudflare() || waiting) schedule(500);
+            }
+        }
         if(saveNow){accountTime();flush();}
         if (liteMode && !saveNow && lastMotionStep !== currentStep) {
             lastMotionStep = currentStep;
@@ -644,6 +652,7 @@ BRIDGE = r"""
         }
         const wait = currentStatus.match(/^Chờ lượt tiếp theo · ([0-9]+):([0-9]{2})$/);
         return {step:stepNode.textContent,metric:metricNode.textContent,
+            cloudflare: cfPause?.state || '',
             popup: currentStep === 'Xác minh / Popup' ? popupInfo : null,
             info:currentStatus, alert:errorNode.textContent,
             seconds: wait && !idle() ? Number(wait[1])*60+Number(wait[2]) : null,
@@ -679,14 +688,14 @@ def jobs(cfg, show=False):
             path="/"+PATHS[service][i]
             url="https://"+host+path
             # Kiểm tra lại trong chính document trước khi thực thi, cả sau chuyển hướng.
-            run="""() => {
+            run="""verificationState => {
                 if (location.origin !== %s || location.pathname.replace(/[/]$/, '') !== %s ||
                     document.readyState === 'loading' || !document.body) return null;
                 if (!window.__autotikLiteRead) {
                     const __autoTikHeadless = %s;
                     %s
                 }
-                return window.__autotikLiteRead?.(false);
+                return window.__autotikLiteRead?.(false, verificationState);
             }""" % (json.dumps("https://"+host),json.dumps(path),json.dumps(not show),js)
             result.append(dict(key=host+"/"+service,host=host,service=service,target=target,url=url,run=run))
     return result
@@ -754,13 +763,58 @@ def check_location(page, job):
         raise RuntimeError("Trang chuyển hướng ngoài địa chỉ đã chọn")
 
 
+async def cloudflare_state(page):
+    """Observe only user-visible Cloudflare UI. Never click or read challenge responses."""
+    frames = getattr(page, "frames", ())
+    if not isinstance(frames, (list, tuple)):
+        return ""
+    widgets = [f for f in frames if f.url.startswith("https://challenges.cloudflare.com/")]
+    if not widgets:
+        return ""
+
+    async def inspect():
+        states = set()
+        for frame in widgets:
+            owner = await frame.frame_element()
+            try:
+                if not await owner.evaluate("""el => {
+                    const r = el.getBoundingClientRect();
+                    return r.width > 5 && r.height > 5 &&
+                        el.checkVisibility({opacityProperty:true, visibilityProperty:true});
+                }"""):
+                    continue
+            finally:
+                await owner.dispose()
+            text = " ".join((await frame.locator("body").inner_text(timeout=700)).lower().split())
+            if (await frame.get_by_role("checkbox").first.is_visible()
+                    or re.search(r"verify (?:that )?you(?: are|'re) (?:a )?human|"
+                                 r"xác minh bạn là (?:con )?người", text)):
+                return "manual"
+            if re.search(r"verifying|checking|đang xác minh|failed|expired|timed out|không thành công|thất bại", text):
+                states.add("waiting")
+            elif re.match(r"^(?:success(?:ful)?|(?:xác minh )?thành công)\b", text):
+                states.add("success")
+            else:
+                states.add("waiting")
+        if "waiting" in states:
+            return "waiting"
+        return "success" if states else ""
+
+    try:
+        return await asyncio.wait_for(inspect(), 2)
+    except (BrowserError, asyncio.TimeoutError):
+        # A frame can be replaced while we read it. An unreadable frame never means success.
+        return "waiting"
+
+
 async def read(page, job, final=False):
     check_location(page, job)
     # set_default_timeout không giới hạn evaluate khi luồng JS bị treo.
-    expr = "() => window.__autotikLiteRead?.(" + ("true" if final else "false") + ")"
-    status = await asyncio.wait_for(page.evaluate(expr), 5 if final else READ_LIMIT)
+    state = "" if final else await cloudflare_state(page)
+    expr = "state => window.__autotikLiteRead?.(" + ("true" if final else "false") + ", state)"
+    status = await asyncio.wait_for(page.evaluate(expr, state), 5 if final else READ_LIMIT)
     if status is None and not final:
-        status = await asyncio.wait_for(page.evaluate(job["run"]), READ_LIMIT)
+        status = await asyncio.wait_for(page.evaluate(job["run"], state), READ_LIMIT)
     return status
 
 
@@ -817,7 +871,7 @@ def observe(item, entry, status, now, wall):
 
 def expired(item, now, test):
     return (now - item["start"] >= (22 if test else HARD_LIMIT)
-            or now - item["changed"] >= IDLE_LIMIT)
+            or ("cf_start" not in item and now - item["changed"] >= IDLE_LIMIT))
 
 
 def report_popup(folder, job, popup, after_ok=False):
@@ -876,6 +930,24 @@ async def watch(item, entry, save_state, show, test):
         if status:
             before = item.get("turn_reloads", 0)
             changed = observe(item, entry, status, now, time.time())
+            cf = status.get("cloudflare")
+            if cf and "due" not in item and not item.get("confirmed"):
+                started = item.setdefault("cf_start", now)
+                manual = cf == "manual"
+                if manual or now - started >= CLOUDFLARE_WAIT:
+                    notice = "manual" if manual else "timeout"
+                    if entry.get("cf_notice") != notice:
+                        entry["cf_notice"] = notice
+                        changed = True
+                    if not show:
+                        item["security_required"] = True
+                        item["popup_seen"] = True
+            elif item.pop("cf_start", None) is not None:
+                item["changed"] = now
+                entry.pop("cf_notice", None)
+                entry.pop("security_required", None)
+                changed = True
+                log(job["key"], "[Cloudflare] Đã hết trạng thái chờ, đọc lại trang")
             if status["step"] == "Xác minh / Popup":
                 item["popup_seen"] = True
                 if not item.get("popup_logged"):
@@ -902,6 +974,11 @@ async def watch(item, entry, save_state, show, test):
                 item["protected"] = item["due"]
             if status["paused"] and not show:
                 return "Đã dừng trong badge, mở chế độ xem để tiếp tục"
+            if cf and not show:
+                if "due" in item or item.get("confirmed"):
+                    return "Chờ lượt tiếp theo" if "due" in item else "Đã xác nhận"
+                if item.get("security_required"):
+                    return "Cloudflare cần xác minh" if manual else "Chờ Cloudflare quá 90s"
             if not show and status["step"] == "Tìm kiếm quá hạn":
                 return "Tìm kiếm quá 45s, nhường lượt"
             if not show and status["step"] == "Xác minh / Popup":
@@ -966,6 +1043,8 @@ async def run_job(job, page, entry, folder, save_state, show, test, protect=None
             entry["security_required"] = True
         elif reason != "Đã dừng":
             entry.pop("security_required", None)
+            if "cf_start" not in item or item.get("confirmed") or "due" in item:
+                entry.pop("cf_notice", None)
         entry.update(step=reason, paused=paused)
         set_due(entry, item.get("due", time.time() + delay))
         if monitor:
@@ -1035,9 +1114,9 @@ async def run(pw, cfg, folder, show=False, test=False, schedule=None, heartbeat=
 
     channels = None
     notices = []
-    if dashboard and discord and discord.channels:
+    if dashboard and discord:
         channels = discord_channels.Channels(dashboard, _tg_service_name(), folder)
-        notices = [asyncio.create_task(channels.loop(role)) for role in channels.hooks]
+        notices = [asyncio.create_task(channels.loop(role)) for role in (*channels.hooks, "cloudflare")]
     busy = {}
     ctx = None
     peak = 0

@@ -2,7 +2,7 @@
 
 AutoTik-Lite dùng Python 3.10+ và Playwright để quản lý ba tác vụ `follow`, `likes` và `views` trên **TikFollowers** và **TikFames**. Mỗi cặp website và tác vụ có lịch chạy riêng. Với `max_pages = 1`, mỗi tiến trình chỉ xử lý một tác vụ tại một thời điểm và tự đóng trình duyệt khi tất cả tác vụ đang chờ để tiết kiệm RAM.
 
-[Northflank](#northflank) · [Liveness Check](#liveness-check-trên-northflank) · [Discord](#discord-và-telegram-dự-phòng) · [Telegram](#theo-dõi-qua-telegram) · [Cảnh báo](#cảnh-báo-tác-vụ-chậm) · [Tài nguyên và thống kê ngày](#tài-nguyên-và-thống-kê-ngày) · [Cấu hình](#cấu-hình) · [AdBlock](#adblock) · [Đọc log](#đọc-log) · [Chẩn đoán popup](#chẩn-đoán-popup) · [Kiểm thử](#kiểm-thử) · [Docker Compose](#docker-compose) · [Windows](#windows)
+[Northflank](#northflank) · [Liveness Check](#liveness-check-trên-northflank) · [Discord](#discord-và-telegram-dự-phòng) · [Telegram](#theo-dõi-qua-telegram) · [Cảnh báo](#cảnh-báo-tác-vụ-chậm) · [Tài nguyên và thống kê ngày](#tài-nguyên-và-thống-kê-ngày) · [Cấu hình](#cấu-hình) · [AdBlock](#adblock) · [Đọc log](#đọc-log) · [Chờ Cloudflare](#chờ-cloudflare) · [Chẩn đoán popup](#chẩn-đoán-popup) · [Kiểm thử](#kiểm-thử) · [Docker Compose](#docker-compose) · [Windows](#windows)
 
 ---
 
@@ -99,7 +99,7 @@ Mỗi dịch vụ sửa một bảng Discord riêng. Bảng hiển thị tiến 
 - RAM đạt ít nhất 90% trong ba mẫu liên tiếp cách nhau khoảng 30 giây sẽ phát một cảnh báo. Khi RAM giảm dưới 85%, hệ thống cho phép cảnh báo đợt mới. Không tính phần trăm khi chỉ có RSS. Thanh màu hiển thị theo các nấc 10%. CPU và RAM cao trong một mẫu riêng lẻ chưa chứng minh dịch vụ bị treo.
 - Mỗi 30 giây ứng dụng kiểm tra trạng thái lượt lỗi và thay đổi hoạt động. Trạng thái ngắn giữa hai lần kiểm tra có thể chỉ xuất hiện trong log Northflank. Tiến trình bị tắt đột ngột có thể không gửi kịp thông báo.
 - Báo cáo lấy số liệu từ `daily.json`. Nếu dịch vụ khởi động muộn, nó kiểm tra lại ngày hôm qua. Không có dữ liệu thì không gửi. Sau khi gửi thành công, ứng dụng lưu ngày trong `discord_report_sent.json` để hạn chế gửi lại khi restart. Gắn volume riêng cho từng dịch vụ tại `/app/data` để giữ dữ liệu qua lần thay pod.
-- Ba webhook bổ sung là tùy chọn. Nếu thiếu URL cảnh báo, các cảnh báo tác vụ chậm và lỗi dừng vẫn đi qua webhook chính như trước. Nếu thiếu URL báo cáo hoặc nhật ký, ứng dụng bỏ qua kênh tương ứng. URL sai định dạng hoặc trùng webhook khác trong cùng dịch vụ cũng được bỏ qua.
+- Ba webhook bổ sung là tùy chọn. Nếu thiếu URL cảnh báo, các cảnh báo Cloudflare, tác vụ chậm và lỗi dừng đi qua webhook chính. Nếu thiếu URL báo cáo hoặc nhật ký, ứng dụng bỏ qua kênh tương ứng. URL sai định dạng hoặc trùng webhook khác trong cùng dịch vụ cũng được bỏ qua.
 - Mỗi webhook có thời hạn thử lại riêng. Telegram dự phòng cho bảng, cảnh báo chậm và lỗi dừng. Nhật ký, báo cáo ngày, cảnh báo RAM, xác minh và lượt lỗi chỉ đi qua kênh Discord tương ứng.
 
 ### Chọn kênh và xử lý lỗi
@@ -264,6 +264,21 @@ Bộ lọc dùng quy tắc của Chromium để cho phép trình duyệt tận d
 
 ---
 
+## Chờ Cloudflare
+
+Áp dụng cho Follow, Likes, Views trên cả TikFollowers và TikFames khi chạy bằng Python hoặc Docker. Không cần thêm biến môi trường hay sửa Liveness Check. Ứng dụng quan sát giao diện hiển thị, không bấm ô xác minh, không đọc mã phản hồi Turnstile và không gửi nội dung khung xác minh lên Discord.
+
+| Trạng thái | Cách xử lý |
+| --- | --- |
+| `Chờ Cloudflare` | Tạm dừng thao tác và tải lại tự động. Thời gian chờ này không trừ vào giới hạn tìm kiếm 45 giây. |
+| Khung báo thành công hoặc trang bỏ khung | Đọc lại trang và tiếp tục ở bước hiện tại. Nếu khung biến mất, ứng dụng chờ thêm 1,5 giây để tránh thao tác khi trang đang thay khung. Kết quả xác minh không được tính là lượt OK. |
+| `Cloudflare cần xác minh` | Khi thấy ô xác minh hoặc lời nhắc xác minh thủ công, ứng dụng báo Discord kèm tên dịch vụ và tác vụ. |
+| `Chờ Cloudflare quá 90s` | Chưa xác định được kết quả. Cảnh báo này tách riêng với yêu cầu thao tác thủ công. |
+
+Trong chế độ nền trên Northflank, nếu cần xác minh thủ công hoặc đã chờ 90 giây, tác vụ nhường trang và hẹn kiểm tra lại sau 15 phút. Lịch đã nhận từ website vẫn được ưu tiên. Những tác vụ khác tiếp tục theo lịch. Discord dùng `DISCORD_ALERTS_WEBHOOK_URL` nếu đã cấu hình, nếu thiếu thì gửi cảnh báo Cloudflare bằng `DISCORD_WEBHOOK_URL`. Bật **All Messages** cho kênh nhận cảnh báo. Ứng dụng tránh báo lặp cho cùng tác vụ khi trạng thái chưa được giải quyết trong cùng tiến trình.
+
+Nếu cần thao tác trực tiếp, dùng chế độ `python main.py --show` trên máy có màn hình. Ứng dụng giữ trang để bạn xử lý trong giới hạn 720 giây của lượt. Xác minh ở trình duyệt cá nhân không xác minh thay cho phiên Northflank. Khi website liên tục yêu cầu thao tác thủ công, dịch vụ nền có thể chưa hoàn thành được lượt.
+
 ## Chẩn đoán popup
 
 Tìm `[POPUP]` trong **Logs**. Dòng `Có hộp thoại` cho biết có hộp thoại xuất hiện trên trang. Dòng `Không thấy hộp thoại · Cụm chữ trên trang = security check` chỉ báo có cụm chữ trùng khớp, chưa đủ để kết luận IP bị chặn.
@@ -296,7 +311,7 @@ python -m unittest discover -s tests -v
 - Lệnh đầu chạy trên trang mô phỏng với thư mục tạm, không gửi yêu cầu thật tới website và không gửi tin nhắn Telegram hay Discord.
 - Lệnh thứ hai chạy [bộ kiểm thử](./tests). Bài tích hợp Redis cần biến `TEST_REDIS_URL` trỏ tới cơ sở dữ liệu thử nghiệm riêng.
 
-Bộ kiểm thử có **97 bài** khi bật Redis thử nghiệm. [Kiểm thử xác minh](./tests/test_verification.py) mô phỏng phản hồi chậm, yêu cầu bảo mật trên sáu biểu mẫu và việc giữ lịch đã nhận. [Kiểm thử bốn kênh](./tests/test_channels.py) kiểm tra bố cục, phân luồng, giới hạn riêng, cảnh báo RAM và báo cáo qua nửa đêm. [Kiểm thử Discord](./tests/test_discord.py) dùng webhook giả lập để kiểm tra chuyển kênh, giới hạn API, phục hồi và tạo lại bảng. [Các bài kiểm tra Telegram](./tests/test_telegram_limits.py) giả lập chờ hơn 10 tiếng, khởi động lại, lỗi 429 liên tiếp, mất mạng, lỗi lưu tệp và phục hồi. Các bài kiểm tra bao gồm nhường lượt, lưu thời hạn, khôi phục trạng thái, đồng bộ Redis, heartbeat của vòng lặp điều phối, Telegram giả lập, cảnh báo, đọc cgroup, thống kê qua nửa đêm, giới hạn dữ liệu và kiểm tra cache bằng Chromium trên máy cục bộ. `--test` dùng trình mô phỏng riêng và tắt AdBlock. Kết quả ngoại tuyến không đo giới hạn CPU, RAM hay hoạt động của trang thật.
+Bộ kiểm thử có **109 bài** khi bật Redis thử nghiệm. [Kiểm thử Cloudflare](./tests/test_cloudflare.py) dùng các khung mô phỏng ngoại tuyến để kiểm tra việc tạm dừng, tiếp tục, hết giờ, giữ lịch và chờ người dùng xác minh. [Kiểm thử xác minh](./tests/test_verification.py) mô phỏng phản hồi chậm, yêu cầu bảo mật trên sáu biểu mẫu và việc giữ lịch đã nhận. [Kiểm thử bốn kênh](./tests/test_channels.py) kiểm tra bố cục, phân luồng, giới hạn riêng, cảnh báo RAM và báo cáo qua nửa đêm. [Kiểm thử Discord](./tests/test_discord.py) dùng webhook giả lập để kiểm tra chuyển kênh, giới hạn API, phục hồi và tạo lại bảng. [Các bài kiểm tra Telegram](./tests/test_telegram_limits.py) giả lập chờ hơn 10 tiếng, khởi động lại, lỗi 429 liên tiếp, mất mạng, lỗi lưu tệp và phục hồi. Các bài kiểm tra bao gồm nhường lượt, lưu thời hạn, khôi phục trạng thái, đồng bộ Redis, heartbeat của vòng lặp điều phối, Telegram giả lập, cảnh báo, đọc cgroup, thống kê qua nửa đêm, giới hạn dữ liệu và kiểm tra cache bằng Chromium trên máy cục bộ. `--test` dùng trình mô phỏng riêng và tắt AdBlock. Kết quả ngoại tuyến không đo giới hạn CPU, RAM hay hoạt động của trang thật.
 
 ### Dùng script riêng
 

@@ -201,6 +201,11 @@
         reloadTask=setTimeout(() => {
             reloadTask=null;
             if(idle() || !active){reloadScheduled=false;return}
+            if (holdCloudflare()) {
+                reloadScheduled = false;
+                schedule(500);
+                return;
+            }
             countReload();
             try { sessionStorage.setItem(reloadKey, String(Date.now())); } catch {}
             location.reload();
@@ -216,6 +221,88 @@
         const css = getComputedStyle(el);
         return r.width > 5 && r.height > 5 && css.display !== 'none' &&
             css.visibility === 'visible' && css.opacity !== '0';
+    }
+
+    // Read only the visible verification UI. Never interact with a challenge.
+    const cfSelector = 'iframe[src^="https://challenges.cloudflare.com/"],' +
+        'iframe[title*="cloudflare security" i],.cf-turnstile';
+    let cfSample = '', cfSampleAt = 0, cfElement = null, cfPause = null;
+    function cfWidget() {
+        return [...document.querySelectorAll(cfSelector)].find(visible);
+    }
+
+    function sampleCloudflare(state) {
+        cfSample = state;
+        cfSampleAt = performance.now();
+        cfElement = state ? cfWidget() : null;
+    }
+
+    // Preserve the elapsed part of each step. Site countdowns are wall-clock deadlines.
+    function resumeTimers(ms) {
+        if (searchAt) searchAt += ms;
+        if (sentAt) sentAt += ms;
+        if (fillAt) fillAt += ms;
+        if (lastAction) lastAction += ms;
+        if (unknownSince) unknownSince += ms;
+        if (limitSince) limitSince += ms;
+        if (readySince) readySince += ms;
+        if (terminalAt) terminalAt += ms;
+        if (loadingState) loadingState.since += ms;
+        if (memBreakUntil) memBreakUntil += ms;
+        if (memBreakTried) memBreakTried += ms;
+        if (typeof chosenAt !== 'undefined') {
+            if (chosenAt) chosenAt += ms;
+            if (chooseEnterAt) chooseEnterAt += ms;
+            if (lastChooseBumpAt) lastChooseBumpAt += ms;
+            if (lastConfirmBumpAt) lastConfirmBumpAt += ms;
+        } else {
+            if (returnSince) returnSince += ms;
+            if (confirmMissingSince) confirmMissingSince += ms;
+            if (searchMissingSince) searchMissingSince += ms;
+        }
+    }
+
+    function holdCloudflare() {
+        const widget = cfWidget();
+        const now = performance.now();
+        let state = cfSample;
+        // A replacement widget must get its own observation.
+        if (widget && widget !== cfElement) state = 'waiting';
+        if (state === 'success' && now - cfSampleAt > 3500) state = 'waiting';
+        if (!state && widget) state = 'waiting';
+        if (!state && document.body) {
+            // Cloudflare may also present a full-page check without an iframe.
+            const text = read(document.body);
+            if (/\bcloudflare\b/i.test(text)) {
+                if (/verify (?:that )?you(?: are|'re) (?:a )?human|xác minh bạn là (?:con )?người/i.test(text))
+                    state = 'manual';
+                else if (/checking your browser|verifying(?: you are human)?(?:…|\.\.\.)|đang xác minh/i.test(text))
+                    state = 'waiting';
+            }
+        }
+        if (!state && cfPause) {
+            // Ignore brief gaps when the website swaps frames.
+            cfPause.gone ??= now;
+            if (now - cfPause.gone < 1500) return true;
+        } else if (cfPause) {
+            cfPause.gone = null;
+        }
+        if (!state || state === 'success') {
+            if (cfPause) {
+                resumeTimers(now - cfPause.start);
+                const prior = cfPause;
+                cfPause = null;
+                setStep(prior.step, prior.status);
+            }
+            return false;
+        }
+        cfPause ??= {start: now, step: currentStep, status: currentStatus};
+        if (cfPause.state !== state) {
+            cfPause.state = state;
+            if (state === 'manual') setStep('Cloudflare cần xác minh', 'Chờ bạn xác minh trên trang', 'warn');
+            else setStep('Chờ Cloudflare', 'Chờ trang xác minh · Tạm ngừng thao tác');
+        }
+        return true;
     }
 
     const verification = /verify you are human|checking your browser|security check|xác minh bạn là người|complete the captcha|confirm you are human/i;
@@ -307,7 +394,7 @@
         timer = setTimeout(() => {
             due = Infinity;
             try {
-                schedule(step());
+                schedule(holdCloudflare() ? 500 : step());
             } catch (error) {
                 console.warn('[nhtmod]', error);
                 addLog(`Lỗi: ${error?.message || error}`, 'err');

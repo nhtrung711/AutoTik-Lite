@@ -91,6 +91,39 @@ class ChannelTests(unittest.IsolatedAsyncioTestCase):
         await self.channels.alerts()
         self.assertEqual(len(self.calls), 2)
 
+    async def test_cloudflare_alerts_once_and_rearm(self):
+        entry = self.data["site/views"]
+        entry.update(security_required=True, cf_notice="manual")
+        await self.channels.cloudflare()
+        await self.channels.alerts()
+        await self.channels.cloudflare()
+        self.assertEqual(len(self.calls), 1)
+        role, _, body = self.calls[0]
+        self.assertEqual(role, "2")
+        self.assertIn("Cần xác minh thủ công", body["embeds"][0]["description"])
+        self.assertNotIn("flags", body)
+        entry.clear()
+        await self.channels.cloudflare()
+        entry["cf_notice"] = "manual"
+        await self.channels.cloudflare()
+        self.assertEqual(len(self.calls), 2)
+
+    async def test_cloudflare_dashboard_fallback_and_backoff(self):
+        self.primary.channels.pop("alerts")
+        entry = self.data["site/views"]
+        entry["cf_notice"] = "timeout"
+        self.primary.pause("offline", 60)
+        await self.channels.cloudflare()
+        self.assertFalse(self.calls)
+        self.primary.retry_at = 0
+        await self.channels.cloudflare()
+        self.assertEqual(self.calls[0][:2], ("1", "POST"))
+        self.assertIn("90 giây", self.calls[0][2]["embeds"][0]["description"])
+        self.assertIsNone(self.primary.mid)
+        entry["cf_notice"] = "manual"
+        await self.channels.cloudflare()
+        self.assertEqual(len(self.calls), 2)
+
     async def test_failed_round_dedup(self):
         self.data["site/likes"]["outcome"] = "Lượt lỗi"
         await self.channels.alerts()
