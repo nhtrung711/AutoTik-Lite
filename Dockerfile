@@ -8,13 +8,25 @@ ENV PLAYWRIGHT_BROWSERS_PATH=/opt/pw \
     PYTHONDONTWRITEBYTECODE=1 \
     DISPLAY=:99
 
+# Cài xvfb + xauth (bắt buộc cho xvfb-run) + chromium + chromedriver cho cloudflare-skip
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
         libatomic1 \
+        xvfb \
+        xauth \
         chromium \
         chromium-driver \
-        xvfb \
     && rm -rf /var/lib/apt/lists/*
+
+# Bọc Chromium để luôn thêm --no-sandbox --disable-dev-shm-usage khi chạy trong container
+# (tránh lỗi: Connection closed while reading from the driver)
+RUN if [ -x /usr/bin/chromium ]; then \
+        mv /usr/bin/chromium /usr/bin/chromium.real && \
+        printf '#!/bin/sh\nexec /usr/bin/chromium.real --no-sandbox --disable-dev-shm-usage --disable-gpu "$@"\n' > /usr/bin/chromium && \
+        chmod +x /usr/bin/chromium; \
+    fi && \
+    ln -sf /usr/bin/chromium /usr/bin/google-chrome && \
+    ln -sf /usr/bin/google-chrome /usr/bin/google-chrome-stable
 
 COPY requirements.txt .
 
