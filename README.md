@@ -64,20 +64,43 @@ Nhịp cho biết vòng lặp điều phối còn chạy. Một trang riêng l�
 
 Mỗi dịch vụ sửa một bảng Discord riêng. Bảng hiển thị tiến độ, lỗi, lịch chạy, CPU, RAM, uptime và thống kê ngày. Viền xanh lá biểu thị đang chạy, xanh dương là chờ lịch, vàng là cảnh báo và đỏ là dừng hoặc báo lỗi. Cảnh báo tác vụ chậm và lỗi khiến ứng dụng thoát được gửi thành tin riêng.
 
+### Bốn kênh Discord
+
+| Kênh văn bản | Số webhook cho hai dịch vụ | Nội dung |
+| --- | --- | --- |
+| `#dashboard` | 2 riêng | Mỗi dịch vụ sửa một bảng gồm Follow, Likes, Views, thanh tiến độ, CPU, RAM, uptime và thống kê hôm nay. Discord hiển thị thời gian tương đối đến lượt tiếp theo. |
+| `#alerts` | 1 dùng chung | Tác vụ chậm, lượt lỗi, RAM cao và lỗi khiến ứng dụng phải thoát. |
+| `#daily-report` | 1 dùng chung | Mỗi dịch vụ gửi một báo cáo của ngày hôm trước lúc 00:00 theo giờ tiến trình. Docker mặc định dùng giờ Việt Nam. |
+| `#logs` | 1 dùng chung | Khởi động, đổi tác vụ, chờ lịch, trạng thái kết nối của bảng và dừng dịch vụ. Đây là bản tóm tắt, log đầy đủ vẫn nằm trên Northflank. |
+
 ### Thiết lập trên hai dịch vụ Northflank
 
-1. Trong Discord trên máy tính, tạo kênh văn bản riêng `#dashboard`. Mở **Edit Channel → Integrations → Webhooks → New Webhook**. Cần quyền **Manage Webhooks**. Tạo hai webhook, đặt tên theo hai dịch vụ rồi chọn **Copy Webhook URL** cho từng webhook. Có thể dùng hai kênh riêng.
-2. Trên Northflank, mở **Services → tên dịch vụ → Environment** và đặt các biến lúc chạy theo bảng. Dán nguyên URL dạng `https://discord.com/api/webhooks/…/…` vào biến bí mật. Không thêm tham số, không chia sẻ URL trong log, ảnh chụp hay Git. Nếu lộ, xóa webhook và tạo lại.
-3. Giữ nguyên `TG_BOT_TOKEN`, `TG_CHAT_ID`, cấu hình heartbeat và mỗi dịch vụ một instance. Lưu và triển khai từng dịch vụ. Trong **Logs** của pod mới, kiểm tra dòng `Website` và `[Discord] Kênh chính · Telegram dự phòng bật`. Lần tạo bảng thành công sẽ có dòng `[Discord] Đã tạo bảng`.
-4. Trên điện thoại, bật thông báo cho Discord và chọn **All Messages** trong cài đặt thông báo của kênh. Bảng được tạo im lặng và chỉnh sửa tại chỗ. Cảnh báo riêng có thể phát thông báo theo cài đặt thiết bị. Webhook không gắn thẻ người dùng.
+1. Nếu đã có hai bảng trong `#dashboard`, giữ nguyên hai webhook và tin nhắn cũ. Nếu cài mới, tạo kênh này và hai webhook riêng, đặt tên theo tên dịch vụ.
+2. Tạo thêm ba kênh văn bản theo bảng trên. Trong từng kênh, mở **Edit Channel → Integrations → Webhooks → New Webhook**, chọn đúng kênh, lưu và chọn **Copy Webhook URL**. Cần quyền **Manage Webhooks**. Dùng một URL khác nhau cho mỗi loại thông báo.
+3. Mở **Northflank → Services → tên dịch vụ → Environment**. Chọn biến lúc chạy. Lưu các URL dưới dạng biến bí mật, nguyên dạng `https://discord.com/api/webhooks/…/…`. Không thêm tham số hoặc đưa URL vào Git, ảnh chụp hay tin nhắn. Nếu lộ, xóa webhook và tạo lại.
+4. Điền các biến dưới đây. Ba dòng cuối dùng cùng giá trị tương ứng trên hai dịch vụ. Giữ nguyên `TG_BOT_TOKEN`, `TG_CHAT_ID`, cấu hình heartbeat và mỗi dịch vụ một instance.
 
 | Biến | `autotik-lite` | `autotik-lite-2` |
 | --- | --- | --- |
 | `AUTOTIK_SITE` | `tikfollowers.com` | `tikfames.com` |
 | `SERVICE_NAME` | `autotik-lite` | `autotik-lite-2` |
-| `DISCORD_WEBHOOK_URL` | URL webhook thứ nhất | URL webhook thứ hai |
+| `DISCORD_WEBHOOK_URL` | URL dashboard 1 | URL dashboard 2 |
 | `DISCORD_ENABLED` | `1` | `1` |
 | `TG_ENABLED` | `1` | `1` |
+| `DISCORD_ALERTS_WEBHOOK_URL` | URL alerts | URL alerts |
+| `DISCORD_DAILY_WEBHOOK_URL` | URL daily-report | URL daily-report |
+| `DISCORD_LOGS_WEBHOOK_URL` | URL logs | URL logs |
+
+5. Bấm **Save** và triển khai lần lượt từng dịch vụ. Chọn pod mới và tìm `[Discord] Kênh bổ sung alerts, daily, logs`. Dòng này xác nhận ứng dụng nhận đủ biến. Kiểm tra thêm tin khởi động của từng dịch vụ ở `#logs` và hai bảng có đúng tên miền ở `#dashboard`. Kênh cảnh báo có thể trống khi dịch vụ chạy bình thường.
+6. Trên điện thoại, bật thông báo cho Discord và chọn **All Messages** cho `#alerts`. Bảng, nhật ký và tổng kết gửi im lặng. Webhook không gắn thẻ người dùng.
+
+### Cách đọc cảnh báo và báo cáo
+
+- RAM đạt ít nhất 90% trong ba mẫu liên tiếp cách nhau khoảng 30 giây sẽ phát một cảnh báo. Khi RAM giảm dưới 85%, hệ thống cho phép cảnh báo đợt mới. Không tính phần trăm khi chỉ có RSS. Thanh màu hiển thị theo các nấc 10%. CPU và RAM cao trong một mẫu riêng lẻ chưa chứng minh dịch vụ bị treo.
+- Mỗi 30 giây ứng dụng kiểm tra trạng thái lượt lỗi và thay đổi hoạt động. Trạng thái ngắn giữa hai lần kiểm tra có thể chỉ xuất hiện trong log Northflank. Tiến trình bị tắt đột ngột có thể không gửi kịp thông báo.
+- Báo cáo lấy số liệu từ `daily.json`. Nếu dịch vụ khởi động muộn, nó kiểm tra lại ngày hôm qua. Không có dữ liệu thì không gửi. Sau khi gửi thành công, ứng dụng lưu ngày trong `discord_report_sent.json` để hạn chế gửi lại khi restart. Gắn volume riêng cho từng dịch vụ tại `/app/data` để giữ dữ liệu qua lần thay pod.
+- Ba webhook bổ sung là tùy chọn. Nếu thiếu URL cảnh báo, các cảnh báo tác vụ chậm và lỗi dừng vẫn đi qua webhook chính như trước. Nếu thiếu URL báo cáo hoặc nhật ký, ứng dụng bỏ qua kênh tương ứng. URL sai định dạng hoặc trùng webhook khác trong cùng dịch vụ cũng được bỏ qua.
+- Mỗi webhook có thời hạn thử lại riêng. Telegram dự phòng cho bảng, cảnh báo chậm và lỗi dừng. Nhật ký, báo cáo ngày, cảnh báo RAM và lượt lỗi chỉ đi qua kênh Discord tương ứng.
 
 ### Chọn kênh và xử lý lỗi
 
@@ -265,7 +288,7 @@ python -m unittest discover -s tests -v
 - Lệnh đầu chạy trên trang mô phỏng với thư mục tạm, không gửi yêu cầu thật tới website và không gửi tin nhắn Telegram hay Discord.
 - Lệnh thứ hai chạy [bộ kiểm thử](./tests). Bài tích hợp Redis cần biến `TEST_REDIS_URL` trỏ tới cơ sở dữ liệu thử nghiệm riêng.
 
-Bộ kiểm thử có **80 bài** khi bật Redis thử nghiệm. [Kiểm thử Discord](./tests/test_discord.py) dùng webhook giả lập để kiểm tra chuyển kênh, giới hạn API, phục hồi và tạo lại bảng. [Các bài kiểm tra Telegram](./tests/test_telegram_limits.py) giả lập chờ hơn 10 tiếng, khởi động lại, lỗi 429 liên tiếp, mất mạng, lỗi lưu tệp và phục hồi. Các bài kiểm tra bao gồm nhường lượt, lưu thời hạn, khôi phục trạng thái, đồng bộ Redis, heartbeat của vòng lặp điều phối, Telegram giả lập, cảnh báo, đọc cgroup, thống kê qua nửa đêm, giới hạn dữ liệu và kiểm tra cache bằng Chromium trên máy cục bộ. `--test` dùng trình mô phỏng riêng và tắt AdBlock. Kết quả ngoại tuyến không đo giới hạn CPU, RAM hay hoạt động của trang thật.
+Bộ kiểm thử có **91 bài** khi bật Redis thử nghiệm. [Kiểm thử bốn kênh](./tests/test_channels.py) kiểm tra bố cục, phân luồng, giới hạn riêng, cảnh báo RAM và báo cáo qua nửa đêm. [Kiểm thử Discord](./tests/test_discord.py) dùng webhook giả lập để kiểm tra chuyển kênh, giới hạn API, phục hồi và tạo lại bảng. [Các bài kiểm tra Telegram](./tests/test_telegram_limits.py) giả lập chờ hơn 10 tiếng, khởi động lại, lỗi 429 liên tiếp, mất mạng, lỗi lưu tệp và phục hồi. Các bài kiểm tra bao gồm nhường lượt, lưu thời hạn, khôi phục trạng thái, đồng bộ Redis, heartbeat của vòng lặp điều phối, Telegram giả lập, cảnh báo, đọc cgroup, thống kê qua nửa đêm, giới hạn dữ liệu và kiểm tra cache bằng Chromium trên máy cục bộ. `--test` dùng trình mô phỏng riêng và tắt AdBlock. Kết quả ngoại tuyến không đo giới hạn CPU, RAM hay hoạt động của trang thật.
 
 ### Dùng script riêng
 
@@ -289,7 +312,7 @@ docker compose ps
 docker compose logs -f --tail=100
 ```
 
-Compose chuyển các biến tùy chọn `AUTOTIK_SITE`, `AUTOTIK_ADBLOCK`, `AUTOTIK_REDIS_URL`, `SERVICE_NAME`, `DISCORD_WEBHOOK_URL`, `DISCORD_ENABLED`, `TG_ENABLED`, `TG_STALL_MINUTES`, `TG_BOT_TOKEN` và `TG_CHAT_ID` từ môi trường hoặc tệp `.env` cục bộ. Sau khi sửa biến, chạy `docker compose up -d --force-recreate`. Không đưa `.env` vào Git.
+Compose chuyển các biến tùy chọn `AUTOTIK_SITE`, `AUTOTIK_ADBLOCK`, `AUTOTIK_REDIS_URL`, `SERVICE_NAME`, `DISCORD_WEBHOOK_URL`, `DISCORD_ALERTS_WEBHOOK_URL`, `DISCORD_DAILY_WEBHOOK_URL`, `DISCORD_LOGS_WEBHOOK_URL`, `DISCORD_ENABLED`, `TG_ENABLED`, `TG_STALL_MINUTES`, `TG_BOT_TOKEN` và `TG_CHAT_ID` từ môi trường hoặc tệp `.env` cục bộ. Sau khi sửa biến, chạy `docker compose up -d --force-recreate`. Không đưa `.env` vào Git.
 
 Nhấn `Ctrl+C` để thoát màn hình log. Container vẫn chạy nền. Dùng hai lệnh sau để kiểm tra popup gần đây.
 

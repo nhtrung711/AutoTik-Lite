@@ -12,3 +12,4 @@
 scripts/__pycache__/
 scripts/*.pyc
 !discord_notify.py
+!discord_channels.py

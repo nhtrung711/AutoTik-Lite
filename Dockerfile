@@ -20,10 +20,10 @@ RUN useradd --create-home --uid 10001 runner && \
     mkdir -p /app/data && \
     chown runner /app/data
 
-COPY main.py discord_notify.py coordinator.py heartbeat.py monitoring.py config.json ./
+COPY main.py discord_notify.py discord_channels.py coordinator.py heartbeat.py monitoring.py config.json ./
 COPY scripts ./scripts
 
-RUN chmod 755 scripts && chmod 644 main.py discord_notify.py coordinator.py heartbeat.py monitoring.py config.json scripts/*.js scripts/bundle.py
+RUN chmod 755 scripts && chmod 644 main.py discord_notify.py discord_channels.py coordinator.py heartbeat.py monitoring.py config.json scripts/*.js scripts/bundle.py
 
 USER runner
 

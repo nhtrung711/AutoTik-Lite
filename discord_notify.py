@@ -1,9 +1,10 @@
-"""Discord webhook transport. Used by the single dashboard writer."""
+"""Discord webhook transport with separate state and backoff per channel."""
 import hashlib
 import json
 import math
 import os
 import re
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -24,18 +25,36 @@ def configured(folder, log, save):
     url = os.getenv("DISCORD_WEBHOOK_URL", "").strip().rstrip("/")
     if not enabled("DISCORD_ENABLED", bool(url)):
         return None
-    if not re.fullmatch(r"https://discord\.com/api/(?:v10/)?webhooks/[0-9]+/[A-Za-z0-9._-]+", url):
+    pattern = r"https://discord\.com/api/(?:v10/)?webhooks/[0-9]+/[A-Za-z0-9._-]+"
+    if not re.fullmatch(pattern, url):
         log("[Discord] Thiếu hoặc sai URL webhook, bỏ qua Discord")
         return None
-    return Webhook(url, folder, log, save)
+    primary = Webhook(url, folder, log, save)
+    seen = {url.split("/")[-2]}
+    for role in ("alerts", "daily", "logs"):
+        key = f"DISCORD_{role.upper()}_WEBHOOK_URL"
+        endpoint = os.getenv(key, "").strip().rstrip("/")
+        if not endpoint:
+            continue
+        if not re.fullmatch(pattern, endpoint) or endpoint.split("/")[-2] in seen:
+            log("[Discord]", key, "không hợp lệ hoặc trùng, bỏ qua")
+            continue
+        seen.add(endpoint.split("/")[-2])
+        primary.channels[role] = Webhook(endpoint, folder, log, save, role)
+    if primary.channels:
+        log("[Discord] Kênh bổ sung", ", ".join(primary.channels))
+    return primary
 
 
 class Webhook:
-    def __init__(self, url, folder, log, save):
+    def __init__(self, url, folder, log, save, role="dashboard"):
+        self.channels = {}
+        self.lock = threading.Lock()
+        self.role = role
         self.url = url
         self.log = log
         self.save = save
-        self.path = folder / "discord_dashboard.json"
+        self.path = folder / f"discord_{role}.json"
         self.scope = hashlib.sha256(url.encode()).hexdigest()
         self.mid = None
         self.retry_at = self.until = 0
@@ -67,18 +86,22 @@ class Webhook:
         self.retry_at = time.monotonic() + seconds
         self.until = time.time() + seconds
         self.persist()
-        self.log("[Discord]", reason, "· thử lại từ",
+        self.log("[Discord]", self.role, reason, "· thử lại từ",
                  datetime.fromtimestamp(self.until).astimezone().isoformat(timespec="seconds"))
         return False
 
-    def send(self, text, color, *, alert=False, stopped=False):
+    def send(self, text, color, *, alert=False, stopped=False, silent=False, embed=None):
+        with self.lock:
+            return self._send(text, color, alert, stopped, silent, embed)
+
+    def _send(self, text, color, alert, stopped, silent, embed):
         if time.monotonic() < self.retry_at or (stopped and not self.mid):
             return False
         edit = self.mid and not alert
         endpoint = "/messages/" + self.mid if edit else "?wait=true"
         body = {"allowed_mentions": {"parse": []},
-                "embeds": [{"description": text[:4000], "color": color}]}
-        if not alert and not edit:
+                "embeds": [embed or {"description": text[:4000], "color": color}]}
+        if (silent or not alert) and not edit:
             body["flags"] = 4096  # SUPPRESS_NOTIFICATIONS
         request = urllib.request.Request(
             self.url + endpoint, method="PATCH" if edit else "POST",

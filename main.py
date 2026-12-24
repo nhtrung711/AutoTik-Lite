@@ -21,6 +21,7 @@ from coordinator import connect
 from heartbeat import Heartbeat
 import monitoring
 import discord_notify
+import discord_channels
 from scripts.bundle import assemble
 from playwright.async_api import async_playwright, Error as BrowserError
 
@@ -405,6 +406,10 @@ class TelegramDashboard:
 
         return "\n".join(lines)
 
+    def dashboard_blocked(self, now):
+        return (self.discord and self.discord.retry_at > now
+                and (not self.telegram or now < _tg_blocked_until))
+
     async def notify_stalls(self, now):
         monitor = self.monitor
         if not monitor or now < monitor.retry_at:
@@ -412,15 +417,17 @@ class TelegramDashboard:
         late = [key for key in monitor.stalled() if key not in monitor.notified]
         if not late:
             return
-        # The scheduler can advance while this single Telegram writer awaits I/O.
+        # The scheduler can advance while an alert is in flight.
         starts = {k: monitor.since[k] for k in late}
         message = (f"⚠️ Chưa có tiến triển mới ít nhất {monitor.threshold//60} phút"
                    + "\n" + "\n".join(late) + "\nKiểm tra Logs và Health trên Northflank.")
         monitor.retry_at = now + 60
         sent = False
-        if self.discord and now >= self.discord.retry_at:
-            self.next_discord = now + TG_MIN_GAP
-            sent = await asyncio.to_thread(self.discord.send, f"[{_tg_service_name()}] {message}",
+        hook = self.discord.channels.get("alerts", self.discord) if self.discord else None
+        if hook and now >= hook.retry_at:
+            if hook is self.discord:
+                self.next_discord = now + TG_MIN_GAP
+            sent = await asyncio.to_thread(hook.send, f"[{_tg_service_name()}] {message}",
                                            0xED4245, alert=True)
         if not sent and self.telegram:
             sent = await asyncio.to_thread(send_telegram_sync, message)
@@ -455,7 +462,8 @@ class TelegramDashboard:
             warning = "⚠️" in text
             color = 0xED4245 if stopped else 0xFEE75C if warning else 0x57F287 if self.active else 0x3498DB
             self.next_discord = now + TG_MIN_GAP
-            if await asyncio.to_thread(self.discord.send, text, color, stopped=stopped):
+            embed = discord_channels.dashboard(self, _tg_service_name(), text, color, stopped)
+            if await asyncio.to_thread(self.discord.send, text, color, stopped=stopped, embed=embed):
                 self.last_channel = "discord"
                 self.last_signature, self.last_sent = signature, now
                 return
@@ -1010,6 +1018,11 @@ async def run(pw, cfg, folder, show=False, test=False, schedule=None, heartbeat=
         dashboard = TelegramDashboard(folder, cfg["sites"], queue, data, monitor, discord)
         tg_task = asyncio.create_task(dashboard.loop())
 
+    channels = None
+    notices = []
+    if dashboard and discord and discord.channels:
+        channels = discord_channels.Channels(dashboard, _tg_service_name(), folder)
+        notices = [asyncio.create_task(channels.loop(role)) for role in channels.hooks]
     busy = {}
     ctx = None
     peak = 0
@@ -1093,8 +1106,15 @@ async def run(pw, cfg, folder, show=False, test=False, schedule=None, heartbeat=
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        if channels:
+            channels.stop.set()
         if tg_task:
             await dashboard.shutdown(tg_task)
+        if notices:
+            _, pending = await asyncio.wait(notices, timeout=7)
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*notices, return_exceptions=True)
         if ctx:
             await asyncio.wait_for(ctx.close(), 15)
 
@@ -1144,7 +1164,8 @@ if __name__=="__main__":
     except (BrowserError,ValueError,OSError,RuntimeError,KeyError,ScheduleError) as err:
         log("Không thể chạy:",err)
         message = f"❌ Tool dừng do lỗi: {type(err).__name__}. Xem log dịch vụ."
-        sent = not args.test and args.discord and args.discord.send(
+        hook = args.discord and args.discord.channels.get("alerts", args.discord)
+        sent = not args.test and hook and hook.send(
             f"[{_tg_service_name()}] {message}", 0xED4245, alert=True)
         if not args.test and not sent and telegram_enabled() and time.monotonic() >= _tg_blocked_until:
             # The async writer has exited. Preserve the gap after its final edit.
