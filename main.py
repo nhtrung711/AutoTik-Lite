@@ -27,7 +27,7 @@ from playwright.async_api import async_playwright, Error as BrowserError
 
 # === Cloudflare-skip integration ===
 import cloudflare_skip
-from cloudflare_skip import ChallengeError, TimeoutError as CfTimeoutError
+from cloudflare_skip import ChallengeError
 
 ROOT = Path(__file__).resolve().parent
 SITES = ("tikfollowers.com", "tikfames.com")
@@ -716,22 +716,20 @@ def eligible(queue, data, busy, maximum, now):
 async def solve_cloudflare_via_skip(url: str):
     """Sử dụng cloudflare_skip để giải challenge và trả về cookies."""
     try:
-        # cloudflare_skip.get là hàm đồng bộ, chạy trong thread pool
         await asyncio.to_thread(cloudflare_skip.get, url)
-        # Đọc cache cookies
         cache_path = Path.home() / ".cache" / "cloudflare_skip.json"
         if cache_path.exists():
             data = json.loads(cache_path.read_text(encoding="utf-8"))
             hostname = urlparse(url).hostname
-            # Cache có thể lưu theo hostname hoặc domain
             for key in data:
                 if hostname in key or key in hostname:
                     cookies = data[key].get("cookies")
                     if cookies:
                         return cookies
         return None
-    except (ChallengeError, CfTimeoutError) as e:
-        log(f"[Cloudflare-skip] Lỗi giải challenge: {e}")
+    except (ChallengeError, TimeoutError) as e:
+        # TimeoutError ở đây là built-in của Python
+        log(f"[Cloudflare-skip] Lỗi giải challenge/timeout: {e}")
     except Exception as e:
         log(f"[Cloudflare-skip] Lỗi không xác định: {e}")
     return None
