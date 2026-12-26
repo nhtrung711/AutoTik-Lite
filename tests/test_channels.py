@@ -75,6 +75,8 @@ class ChannelTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.primary.mid)
 
     async def test_security_alert_rearms_only_after_recovery(self):
+        # Isolate this alert from unrelated RAM warnings on busy CI hosts.
+        self.monitor.resources.sample = Mock(return_value="RAM 100/512 MiB")
         entry = self.data["site/views"]
         entry["security_required"] = True
         await self.channels.alerts()

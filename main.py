@@ -15,7 +15,7 @@ import urllib.error
 import urllib.request
 from urllib.parse import urlparse
 from datetime import datetime
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, suppress, asynccontextmanager
 
 from coordinator import connect
 from heartbeat import Heartbeat
@@ -23,7 +23,39 @@ import monitoring
 import discord_notify
 import discord_channels
 from scripts.bundle import assemble
-from playwright.async_api import async_playwright, Error as BrowserError
+# Docker uses SeleniumBase. Local Windows and the original test suite use Playwright.
+def engine():
+    name = os.getenv("AUTOTIK_BROWSER_ENGINE", "playwright").strip().lower()
+    if name not in ("playwright", "seleniumbase"):
+        raise ValueError("AUTOTIK_BROWSER_ENGINE không hợp lệ")
+    return name
+
+
+def async_playwright():
+    from playwright.async_api import async_playwright as start
+    return start()
+
+
+try:
+    from playwright.async_api import Error as BrowserError
+except ModuleNotFoundError as exc:
+    if exc.name != "playwright":
+        raise
+
+    class BrowserError(Exception):
+        pass
+
+
+@asynccontextmanager
+async def browser_engine():
+    if engine() == "seleniumbase":
+        from sb_runtime import Browser
+        log("Browser engine: SeleniumBase / Chromium")
+        yield Browser
+    else:
+        async with async_playwright() as pw:
+            yield pw
+
 
 ROOT = Path(__file__).resolve().parent
 SITES = ("tikfollowers.com", "tikfames.com")
@@ -686,7 +718,7 @@ def web_mode(show=False):
 
 
 def proxy_config():
-    """Return Playwright-only proxy settings. Never leak host, IP or credentials in errors/logs."""
+    """Return browser-only proxy settings. Never leak host, IP or credentials in errors/logs."""
     raw = (os.getenv("AUTOTIK_PROXY_URL") or "").strip()
     user = os.getenv("AUTOTIK_PROXY_USER") or ""
     password = os.getenv("AUTOTIK_PROXY_PASS") or ""
@@ -774,6 +806,17 @@ def check_proxy():
                 proxied_ip = json.loads(r.read().decode("utf8")).get("ip")
         else:
             async def probe_socks():
+                if engine() == "seleniumbase":
+                    from sb_runtime import Browser
+                    with tempfile.TemporaryDirectory() as folder:
+                        ctx = await Browser.launch(Path(folder), False, False, cfg, ())
+                        try:
+                            page = ctx.pages[0]
+                            await page.goto(url, timeout=12000)
+                            return json.loads(await ctx.call(ctx.driver.execute_script,
+                                "return document.body.innerText")).get("ip")
+                        finally:
+                            await ctx.close()
                 async with async_playwright() as pw:
                     browser = await pw.chromium.launch(headless=True, proxy=cfg)
                     try:
@@ -839,6 +882,11 @@ def eligible(queue, data, busy, maximum, now):
     return chosen
 
 async def launch(pw, cfg, folder, show=False, test=False):
+    if isinstance(pw, type) and getattr(pw, "seleniumbase", False):
+        if cfg["browser"] != "chromium":
+            raise ValueError("Docker SeleniumBase cần browser=chromium")
+        return await pw.launch(folder, show, test, None if test else proxy_config(),
+                               () if test else ad_domains())
     opts = {"headless": not show, "accept_downloads":False, "service_workers":"block",
             "viewport":{"width":1280,"height":800}, "locale":"en-US", "timezone_id":"Asia/Ho_Chi_Minh"}
     if cfg["browser"]=="msedge":
@@ -932,6 +980,8 @@ async def cloudflare_state(page):
 
 async def read(page, job, final=False):
     check_location(page, job)
+    if getattr(type(page), "read_status", None):
+        return await asyncio.wait_for(page.read_status(job, final), 5 if final else READ_LIMIT)
     # set_default_timeout không giới hạn evaluate khi luồng JS bị treo.
     state = "" if final else await cloudflare_state(page)
     expr = "state => window.__autotikLiteRead?.(" + ("true" if final else "false") + ", state)"
@@ -1188,12 +1238,12 @@ async def run_job(job, page, entry, folder, save_state, show, test, protect=None
             if readable:
                 try:
                     await page.goto("about:blank", wait_until="commit", timeout=5000)
-                except BrowserError:
+                except (BrowserError, RuntimeError):
                     readable = False
             if not readable:
                 try:
                     await asyncio.wait_for(page.close(), 5)
-                except (BrowserError, asyncio.TimeoutError):
+                except (BrowserError, RuntimeError, asyncio.TimeoutError):
                     pass
 
 
@@ -1288,15 +1338,18 @@ async def run(pw, cfg, folder, show=False, test=False, schedule=None, heartbeat=
                 if ctx is None:
                     ctx = await launch(pw, cfg, folder, show, test)
                     worker_pages = list(ctx.pages)
+                if getattr(type(ctx), "seleniumbase", False):
+                    worker_pages = list(ctx.pages)
                 used = {page for page, task in busy.values()}
                 worker_pages = [p for p in worker_pages if not p.is_closed()]
                 page = next((p for p in worker_pages if p not in used and p.url == "about:blank"), None)
                 if page is None:
                     page = await ctx.new_page()
-                    if not test and ad_domains():
+                    if not getattr(type(ctx), "seleniumbase", False) and not test and ad_domains():
                         await filter_page(page, ad_domains())
                     worker_pages.append(page)
-                page.set_default_timeout(12000)
+                if not getattr(type(ctx), "seleniumbase", False):
+                    page.set_default_timeout(12000)
                 args = (job, page, data[job["key"]], folder, save_state, show)
                 if lease is not None:
                     task = asyncio.create_task(coordinated_job(schedule, lease, *args, dashboard=dashboard, monitor=monitor))
@@ -1365,7 +1418,7 @@ async def main(args):
 async def run_app(args, cfg):
     if sys.platform == "linux" and not args.show:
         os.environ.setdefault("MALLOC_ARENA_MAX", "2")
-    async with async_playwright() as pw:
+    async with browser_engine() as pw:
         if args.test:
             with tempfile.TemporaryDirectory() as folder:
                 await run(pw,cfg,Path(folder),test=True)

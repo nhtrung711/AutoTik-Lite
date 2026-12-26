@@ -1,0 +1,2 @@
+seleniumbase==4.60.5
+redis==5.3.1
