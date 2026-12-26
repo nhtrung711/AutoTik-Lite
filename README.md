@@ -56,10 +56,10 @@ Bảng dưới đây minh họa cách chia đều 6 tác vụ (khi bật đủ 3
 Tính năng này **mặc định tắt** để giữ nguyên hành vi và mức RAM của các bản triển khai hiện tại. Khi bật, **chỉ lưu lượng trình duyệt Playwright** đi qua kết nối mã hóa Tailscale về IP nhà trên PC Windows (không mở cổng router, không cần IP tĩnh, tương thích CGNAT). **Redis, Discord, Telegram và Heartbeat vẫn kết nối trực tiếp từ Northflank** nên cảnh báo vẫn hoạt động cả khi PC tắt hoặc mất mạng.
 
 > **Lưu ý quan trọng:**
-> - **Giữ nguyên cơ chế xác minh bảo mật Cloudflare** — đổi IP không bảo đảm hết yêu cầu xác minh thủ công.
+> - **Giữ nguyên cơ chế xác minh bảo mật Cloudflare** — kết quả thực tế trên `autotik-lite` (đã xác nhận `Proxy: OK · Khác IP trực tiếp: CÓ`) vẫn gặp `Please complete the security check` trên Chromium headless Linux. Khi website đòi xác minh thủ công liên tục trên headless, hãy chạy userscript PC v2.2.0 trên Edge thật hoặc `python main.py --show` trên máy có màn hình.
 > - **Gói 512 MB RAM:** chạy thêm `tailscaled` userspace trong mỗi container tốn khoảng **30–60+ MB RSS** (có thể cao hơn khi tải nặng). Hãy bật thử trên **1 service (`autotik-lite`) trước**, theo dõi RAM/OOMKilled trước khi bật cho `autotik-lite-2`.
-> - **Không dùng `--ephemeral`** cho Auth Key 24/7: gói Tailscale Personal miễn phí giới hạn 1.000 phút/tháng cho ephemeral resources, trong khi tagged resources cố định dùng hạn mức 50 thiết bị. Trạng thái node được giữ tại `/app/data/tailscale` (không chia sẻ hoặc commit thư mục `data`).
-> - Khi PC mất mạng/ngủ/khởi động lại, trình duyệt hoạt động **fail-closed** (không tự rò sang IP Northflank), chờ 120 giây rồi thử lại và giữ nguyên dữ liệu/thống kê.
+> - **Không dùng `--ephemeral` và phải bật `Reusable`** cho Auth Key 24/7: gói Tailscale Personal miễn phí giới hạn 1.000 phút/tháng cho ephemeral resources, trong khi tagged resources cố định dùng hạn mức 50 thiết bị. Nếu `/app/data` đang là ổ tạm (`overlay`), cần key `Reusable` và nên gắn volume bền vững tại `/app/data` để giữ `/app/data/tailscale`, cookie và thống kê.
+> - Nếu `tailscale` chưa đăng nhập (`Logged out`) hoặc chưa gắn exit node, `entrypoint.sh` sẽ tự tắt `tailscaled` để cổng `1056` đóng cứng (**fail-closed** thật, không rò IP Northflank), vẫn giữ Heartbeat/Discord/Telegram chạy.
 
 ### Cách 1: Tailscale Exit Node trên PC + userspace trong container (không cần cài phần mềm proxy phụ)
 

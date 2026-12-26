@@ -93,12 +93,19 @@ cleanup_key() {
 }
 trap cleanup_key EXIT INT TERM
 
+stop_tailscaled() {
+    if kill -0 "$ts_pid" 2>/dev/null; then
+        kill "$ts_pid" 2>/dev/null || true
+        wait "$ts_pid" 2>/dev/null || true
+    fi
+}
+
 if [ -S "$socket_path" ]; then
     if [ -n "${AUTOTIK_TS_AUTHKEY:-}" ]; then
-        # Pass auth key via 0600 temp file so it never appears in process command lines.
+        # Pass auth key via 0600 temp file (stripping whitespace/newlines) so it never appears in cmdlines.
         key_file="$(mktemp /tmp/ts-key.XXXXXX)"
         chmod 600 "$key_file"
-        printf '%s' "$AUTOTIK_TS_AUTHKEY" >"$key_file"
+        printf '%s' "$AUTOTIK_TS_AUTHKEY" | tr -d '\r\n ' >"$key_file"
     fi
 
     # Never call `set --` here so the original CMD "$@" stays intact for exec.
@@ -121,14 +128,42 @@ if [ -S "$socket_path" ]; then
             >/dev/null 2>&1 && ts_ok=1
     fi
 
-    if [ "$ts_ok" -eq 1 ]; then
-        echo "[Tailscale] Đã bật userspace exit node (ẩn địa chỉ · chặn LAN)"
-    else
-        echo "[Tailscale] Chưa kết nối được exit node (fail-closed) · Kiểm tra PC/AuthKey/ACL"
-    fi
     cleanup_key
+
+    ts_state="fail"
+    if [ "$ts_ok" -eq 1 ]; then
+        # Verify node is actually logged in with an exit node bound; never allow Logged out direct egress.
+        ts_state="$(tailscale --socket="$socket_path" status --json 2>/dev/null | python -c '
+import json, sys
+try:
+    st = json.load(sys.stdin)
+except Exception:
+    print("fail")
+    raise SystemExit(0)
+if st.get("BackendState") != "Running" or not st.get("ExitNodeStatus"):
+    print("fail")
+elif st["ExitNodeStatus"].get("Online"):
+    print("online")
+else:
+    print("offline")
+' 2>/dev/null || echo "fail")"
+    fi
+
+    case "$ts_state" in
+        online)
+            echo "[Tailscale] Đã bật userspace exit node (ẩn địa chỉ · chặn LAN)"
+            ;;
+        offline)
+            echo "[Tailscale] Đã đăng nhập và gắn exit node · Chờ PC trực tuyến (fail-closed)"
+            ;;
+        *)
+            stop_tailscaled
+            echo "[Tailscale] Chưa đăng nhập hoặc chưa gắn exit node · Đã tắt proxy nội bộ để fail-closed (không rò IP trực tiếp)"
+            ;;
+    esac
 else
-    echo "[Tailscale] Không tạo được socket điều khiển (fail-closed) · Vẫn giữ Heartbeat/Discord/Telegram"
+    stop_tailscaled
+    echo "[Tailscale] Không tạo được socket điều khiển · Đã tắt proxy nội bộ để fail-closed"
 fi
 
 # Apply ONLY to Playwright Chromium via AUTOTIK_PROXY_URL. Do NOT set HTTP_PROXY/HTTPS_PROXY,
