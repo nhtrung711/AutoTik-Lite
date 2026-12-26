@@ -1082,6 +1082,7 @@
     }
 
     // ================= VÒNG LẶP CHÍNH =================
+    // @desktop
     function step() {
         if (idle() || reloadScheduled) return 10000;
         if (!validPage() || !document.body) {
@@ -1091,7 +1092,12 @@
         }
 
         const now = Date.now();
+        if (useClock(now)) return 1000;
         const text = read(document.body);
+        if (!verification.test(text) && dismissNotification()) {
+            setStep('Chờ popup', 'Chờ đóng lời mời bật thông báo');
+            return 500;
+        }
 
         profileCount(text);
         const textSig = text.length + '|' + text.slice(0, 140);
@@ -1153,7 +1159,9 @@
                 done ? 'Chờ đồng hồ (sau khi gửi)' : 'Chờ đồng hồ (giới hạn theo trang)',
                 'Đang đồng bộ theo đồng hồ web...'
             );
-            return showWait(now, true);
+            rememberClock(now, seconds);
+            const delay = showWait(now, true);
+            return cachedClock ? 1000 : delay;
         }
 
         // =====================================================
@@ -1543,7 +1551,8 @@
         addLog(`Bắt đầu trên ${location.hostname}`, 'ok');
         observer.observe(document.body, {
             subtree: true, childList: true, characterData: true,
-            attributes: true, attributeFilter: ['hidden', 'disabled', 'aria-disabled', 'aria-busy']
+            attributes: true, attributeFilter: ['hidden', 'disabled', 'aria-disabled', 'aria-busy', 'open', 'role', 'aria-hidden',
+                'aria-modal', 'data-countdown', 'inert', 'class', 'style']
         });
         schedule(350);
     }
@@ -1567,7 +1576,7 @@
         });
     }
 
-    const observer = new MutationObserver(() => schedule(liteMode || document.hidden ? 900 : 250));
+    const observer = new MutationObserver(pageChanged);
 
     setInterval(() => {
         if (!active) return;

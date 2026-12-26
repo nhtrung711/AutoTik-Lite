@@ -643,7 +643,8 @@ BRIDGE = r"""
             }
         }
         if(saveNow){accountTime();flush();}
-        if (liteMode && !saveNow && lastMotionStep !== currentStep) {
+        if (liteMode && (typeof webMode === 'undefined' || webMode !== 'normal') &&
+            !saveNow && lastMotionStep !== currentStep) {
             lastMotionStep = currentStep;
             for (const animation of document.getAnimations()) {
                 if (animation instanceof CSSAnimation && animation.playState === 'running' &&
@@ -675,6 +676,13 @@ def source(service, cfg):
         raise ValueError("Không tìm thấy cấu hình trong "+service)
     return src.replace(old,new).replace(marker,BRIDGE+marker)
 
+def web_mode(show=False):
+    mode = (os.getenv("AUTOTIK_WEB_MODE") or "").strip().lower()
+    if mode and mode not in ("normal", "light", "ultra"):
+        raise ValueError("AUTOTIK_WEB_MODE phải là normal, light hoặc ultra")
+    return mode or ("normal" if show else "ultra")
+
+
 def jobs(cfg, show=False):
     result=[]
     for service in PATHS:
@@ -693,10 +701,11 @@ def jobs(cfg, show=False):
                     document.readyState === 'loading' || !document.body) return null;
                 if (!window.__autotikLiteRead) {
                     const __autoTikHeadless = %s;
+                    const __autoTikWebMode = %s;
                     %s
                 }
                 return window.__autotikLiteRead?.(false, verificationState);
-            }""" % (json.dumps("https://"+host),json.dumps(path),json.dumps(not show),js)
+            }""" % (json.dumps("https://"+host),json.dumps(path),json.dumps(not show),json.dumps(web_mode(show)),js)
             result.append(dict(key=host+"/"+service,host=host,service=service,target=target,url=url,run=run))
     return result
 
@@ -1090,6 +1099,7 @@ async def coordinated_job(schedule, lease, job, page, entry, folder, save_state,
 
 async def run(pw, cfg, folder, show=False, test=False, schedule=None, heartbeat=None, discord=None):
     queue = jobs(cfg, show)
+    log("Likes / Followers · AUTOTIK_WEB_MODE =", web_mode(show))
     log("Website:", ", ".join(cfg["sites"]), "·", len(queue), "tác vụ · AdBlock:", "off (test)" if test else _adblock_mode())
     state_file = folder / "status.json"
     data = json.loads(state_file.read_text(encoding="utf8")) if state_file.exists() else {}

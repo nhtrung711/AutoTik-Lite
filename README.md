@@ -10,6 +10,20 @@ AutoTik-Lite dùng Python 3.10+ và Playwright để quản lý ba tác vụ `fo
 
 Phương án vận hành chính sử dụng hai dịch vụ nền `autotik-lite` và `autotik-lite-2`. Sau khi các dịch vụ khởi động thành công, bạn có thể tắt máy cá nhân mà không cần chạy thêm Azure hay Windows.
 
+### Likes và Followers trên Northflank
+
+Từ bản đồng bộ với userscript PC v2.2.0, hai tác vụ này dùng [desktop.js](./scripts/desktop.js). Mỗi dịch vụ có thể đặt biến môi trường runtime `AUTOTIK_WEB_MODE` rồi triển khai lại.
+
+| Giá trị | Hiệu ứng website |
+| --- | --- |
+| `normal` | Không thêm CSS giảm hiệu ứng. Mặc định khi chạy với `--show`. |
+| `light` | Rút ngắn chuyển cảnh và giảm bóng, làm mờ. |
+| `ultra` | Mặc định khi chạy nền. Giảm thêm trang trí và đọc trực tiếp đồng hồ khi có một bộ đếm hợp lệ. |
+
+Sau khi build và triển khai, kiểm tra dòng `Likes / Followers · AUTOTIK_WEB_MODE = ultra` trong log nếu dùng mặc định chạy nền. Đặt `normal` để bỏ CSS tối ưu. Các cờ tiết kiệm tài nguyên của Chromium khi chạy nền vẫn giữ nguyên.
+
+Script chỉ chọn **Not now** khi nhận diện được lời mời bật thông báo. Cơ chế chờ xác minh, lịch trả trang cho tác vụ khác, lưu dữ liệu và Views vẫn theo AutoTik-Lite. Dịch vụ không đọc dữ liệu Violentmonkey trên máy cá nhân.
+
 ### Thiết lập dịch vụ
 
 - Dùng [Dockerfile](./Dockerfile) ở thư mục gốc. Bản dựng tự cài Chromium và chạy kiểm thử mô phỏng. Lệnh khởi động mặc định là `python main.py`. Ứng dụng không mở cổng HTTP.
@@ -311,7 +325,7 @@ python -m unittest discover -s tests -v
 - Lệnh đầu chạy trên trang mô phỏng với thư mục tạm, không gửi yêu cầu thật tới website và không gửi tin nhắn Telegram hay Discord.
 - Lệnh thứ hai chạy [bộ kiểm thử](./tests). Bài tích hợp Redis cần biến `TEST_REDIS_URL` trỏ tới cơ sở dữ liệu thử nghiệm riêng.
 
-Bộ kiểm thử có **109 bài** khi bật Redis thử nghiệm. [Kiểm thử Cloudflare](./tests/test_cloudflare.py) dùng các khung mô phỏng ngoại tuyến để kiểm tra việc tạm dừng, tiếp tục, hết giờ, giữ lịch và chờ người dùng xác minh. [Kiểm thử xác minh](./tests/test_verification.py) mô phỏng phản hồi chậm, yêu cầu bảo mật trên sáu biểu mẫu và việc giữ lịch đã nhận. [Kiểm thử bốn kênh](./tests/test_channels.py) kiểm tra bố cục, phân luồng, giới hạn riêng, cảnh báo RAM và báo cáo qua nửa đêm. [Kiểm thử Discord](./tests/test_discord.py) dùng webhook giả lập để kiểm tra chuyển kênh, giới hạn API, phục hồi và tạo lại bảng. [Các bài kiểm tra Telegram](./tests/test_telegram_limits.py) giả lập chờ hơn 10 tiếng, khởi động lại, lỗi 429 liên tiếp, mất mạng, lỗi lưu tệp và phục hồi. Các bài kiểm tra bao gồm nhường lượt, lưu thời hạn, khôi phục trạng thái, đồng bộ Redis, heartbeat của vòng lặp điều phối, Telegram giả lập, cảnh báo, đọc cgroup, thống kê qua nửa đêm, giới hạn dữ liệu và kiểm tra cache bằng Chromium trên máy cục bộ. `--test` dùng trình mô phỏng riêng và tắt AdBlock. Kết quả ngoại tuyến không đo giới hạn CPU, RAM hay hoạt động của trang thật.
+Bộ kiểm thử có **112 bài** khi bật Redis thử nghiệm. [Kiểm thử Cloudflare](./tests/test_cloudflare.py) dùng các khung mô phỏng ngoại tuyến để kiểm tra việc tạm dừng, tiếp tục, hết giờ, giữ lịch và chờ người dùng xác minh. [Kiểm thử xác minh](./tests/test_verification.py) mô phỏng phản hồi chậm, yêu cầu bảo mật trên sáu biểu mẫu và việc giữ lịch đã nhận. [Kiểm thử bốn kênh](./tests/test_channels.py) kiểm tra bố cục, phân luồng, giới hạn riêng, cảnh báo RAM và báo cáo qua nửa đêm. [Kiểm thử Discord](./tests/test_discord.py) dùng webhook giả lập để kiểm tra chuyển kênh, giới hạn API, phục hồi và tạo lại bảng. [Các bài kiểm tra Telegram](./tests/test_telegram_limits.py) giả lập chờ hơn 10 tiếng, khởi động lại, lỗi 429 liên tiếp, mất mạng, lỗi lưu tệp và phục hồi. Các bài kiểm tra bao gồm nhường lượt, lưu thời hạn, khôi phục trạng thái, đồng bộ Redis, heartbeat của vòng lặp điều phối, Telegram giả lập, cảnh báo, đọc cgroup, thống kê qua nửa đêm, giới hạn dữ liệu và kiểm tra cache bằng Chromium trên máy cục bộ. `--test` dùng trình mô phỏng riêng và tắt AdBlock. Kết quả ngoại tuyến không đo giới hạn CPU, RAM hay hoạt động của trang thật.
 
 ### Dùng script riêng
 

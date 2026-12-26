@@ -13,6 +13,11 @@ def assemble(service):
     parts = re.split(r"^// @section (\w+)\n", shared, flags=re.M)
     sections = dict(zip(parts[1::2], parts[2::2]))
     source = (ROOT / (service + ".js")).read_text(encoding="utf-8-sig")
+    if service in ("follow", "likes"):
+        desktop = (ROOT / "desktop.js").read_text(encoding="utf-8")
+        if source.count("    // @desktop\n") != 1:
+            raise ValueError(f"Missing desktop section in {service}")
+        source = source.replace("    // @desktop\n", desktop)
     marker = r"^    // @shared (\w+)\n"
     if re.findall(marker, source, re.M) != parts[1::2] or len(sections) != len(parts)//2:
         raise ValueError(f"Invalid shared sections in {service}")
