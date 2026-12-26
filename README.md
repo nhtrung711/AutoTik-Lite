@@ -2,7 +2,7 @@
 
 AutoTik-Lite dùng Python 3.10+ và Playwright để quản lý ba tác vụ `follow`, `likes` và `views` trên **TikFollowers** và **TikFames**. Mỗi cặp website và tác vụ có lịch chạy riêng. Với `max_pages = 1`, mỗi tiến trình chỉ xử lý một tác vụ tại một thời điểm và tự đóng trình duyệt khi tất cả tác vụ đang chờ để tiết kiệm RAM.
 
-[Northflank](#northflank) · [Liveness Check](#liveness-check-trên-northflank) · [Discord](#discord-và-telegram-dự-phòng) · [Telegram](#theo-dõi-qua-telegram) · [Cảnh báo](#cảnh-báo-tác-vụ-chậm) · [Tài nguyên và thống kê ngày](#tài-nguyên-và-thống-kê-ngày) · [Cấu hình](#cấu-hình) · [AdBlock](#adblock) · [Đọc log](#đọc-log) · [Chờ Cloudflare](#chờ-cloudflare) · [Chẩn đoán popup](#chẩn-đoán-popup) · [Kiểm thử](#kiểm-thử) · [Docker Compose](#docker-compose) · [Windows](#windows)
+[Northflank](#northflank) · [Proxy IP nhà (Tailscale)](#proxy-ip-nhà-qua-tailscale) · [Liveness Check](#liveness-check-trên-northflank) · [Discord](#discord-và-telegram-dự-phòng) · [Telegram](#theo-dõi-qua-telegram) · [Cảnh báo](#cảnh-báo-tác-vụ-chậm) · [Tài nguyên và thống kê ngày](#tài-nguyên-và-thống-kê-ngày) · [Cấu hình](#cấu-hình) · [AdBlock](#adblock) · [Đọc log](#đọc-log) · [Chờ Cloudflare](#chờ-cloudflare) · [Chẩn đoán popup](#chẩn-đoán-popup) · [Kiểm thử](#kiểm-thử) · [Docker Compose](#docker-compose) · [Windows](#windows)
 
 ---
 
@@ -49,7 +49,80 @@ Bảng dưới đây minh họa cách chia đều 6 tác vụ (khi bật đủ 3
 3. Đối chiếu hai dòng `Website` và loại lịch giữa hai dịch vụ. Nếu cả hai cùng nhận một website và đều dùng `Lịch cục bộ`, tác vụ có thể chạy trùng.
 4. Trong **Metrics** và **Events**, theo dõi RAM, CPU và số lần khởi động lại. Nếu xuất hiện `OOMKilled`, kiểm tra mức RAM ngay trước thời điểm đó.
 
-### Liveness Check trên Northflank
+---
+
+## Proxy IP nhà qua Tailscale
+
+Tính năng này **mặc định tắt** để giữ nguyên hành vi và mức RAM của các bản triển khai hiện tại. Khi bật, **chỉ lưu lượng trình duyệt Playwright** đi qua kết nối mã hóa Tailscale về IP nhà trên PC Windows (không mở cổng router, không cần IP tĩnh, tương thích CGNAT). **Redis, Discord, Telegram và Heartbeat vẫn kết nối trực tiếp từ Northflank** nên cảnh báo vẫn hoạt động cả khi PC tắt hoặc mất mạng.
+
+> **Lưu ý quan trọng:**
+> - **Giữ nguyên cơ chế xác minh bảo mật Cloudflare** — đổi IP không bảo đảm hết yêu cầu xác minh thủ công.
+> - **Gói 512 MB RAM:** chạy thêm `tailscaled` userspace trong mỗi container tốn khoảng **30–60+ MB RSS** (có thể cao hơn khi tải nặng). Hãy bật thử trên **1 service (`autotik-lite`) trước**, theo dõi RAM/OOMKilled trước khi bật cho `autotik-lite-2`.
+> - **Không dùng `--ephemeral`** cho Auth Key 24/7: gói Tailscale Personal miễn phí giới hạn 1.000 phút/tháng cho ephemeral resources, trong khi tagged resources cố định dùng hạn mức 50 thiết bị. Trạng thái node được giữ tại `/app/data/tailscale` (không chia sẻ hoặc commit thư mục `data`).
+> - Khi PC mất mạng/ngủ/khởi động lại, trình duyệt hoạt động **fail-closed** (không tự rò sang IP Northflank), chờ 120 giây rồi thử lại và giữ nguyên dữ liệu/thống kê.
+
+### Cách 1: Tailscale Exit Node trên PC + userspace trong container (không cần cài phần mềm proxy phụ)
+
+**Trên PC Windows:**
+1. Cài Tailscale từ trang chính thức, đăng nhập tài khoản cá nhân (gói Personal miễn phí).
+2. Mở PowerShell quyền Administrator và bật chế độ Exit Node (không bật Subnet Router để không lộ mạng LAN nhà):
+   ```powershell
+   tailscale set --advertise-exit-node
+   ```
+3. Mở **Tailscale Admin Console → Machines**, tìm PC Windows → **Edit route settings → Use as exit node**.
+4. Chỉnh nguồn điện Windows để PC không tự ngủ khi bạn muốn duy trì kết nối (Settings → System → Power & battery → Screen and sleep).
+5. Trong **Access controls (ACL)**, tạo tag riêng (ví dụ `tag:autotik-nf`) và chỉ cho phép tag đó đi ra Internet qua Exit Node (không mở `192.168.x.x` hoặc các thiết bị khác trong tailnet):
+   ```json
+   {
+     "tagOwners": { "tag:autotik-nf": ["autogroup:admin"] },
+     "acls": [
+       { "action": "accept", "src": ["tag:autotik-nf"], "dst": ["autogroup:internet:*"] }
+     ]
+   }
+   ```
+6. Vào **Settings → Keys → Generate auth key**: bật **Reusable** (nếu dùng cho cả 2 service), **gắn `tag:autotik-nf`**, **tắt Ephemeral**. Lưu key ở nơi an toàn, **không đưa lên GitHub**.
+
+**Trên Northflank (làm từng service, thử `autotik-lite` trước):**
+1. Đảm bảo đã gắn volume riêng tại `/app/data` (UID `10001` ghi được) và bản build dùng image có `entrypoint.sh` + binary `tailscale`/`tailscaled`.
+2. Trong **Environment** (biến lúc chạy / Secrets), thêm:
+
+| Biến | Loại | Giá trị |
+| --- | --- | --- |
+| `AUTOTIK_TS_ENABLED` | Env | `1` |
+| `AUTOTIK_TS_EXIT_NODE` | Secret | Tên máy hoặc Tailscale IP `100.x.y.z` của PC Windows |
+| `AUTOTIK_TS_AUTHKEY` | Secret | Auth key vừa tạo (chỉ cần khi đăng ký lần đầu hoặc mất `/app/data/tailscale`) |
+| `AUTOTIK_TS_TAGS` | Env | `tag:autotik-nf` |
+| `AUTOTIK_TS_HOSTNAME` | Env | `autotik-lite` (service 2 đặt `autotik-lite-2`) |
+
+3. Triển khai lại service. Trong **Logs**, kiểm tra có dòng:
+   - `[Tailscale] Đã bật userspace exit node (ẩn địa chỉ · chặn LAN)`
+   - `Proxy trình duyệt: bật (http · ẩn địa chỉ · fail-closed)`
+4. Trong **Shell** của pod, chạy kiểm tra không in IP thô:
+   ```sh
+   python main.py --check-proxy
+   ```
+   Kết quả mong đợi: `Proxy: OK (http · ẩn địa chỉ) · Khác IP trực tiếp: CÓ · Hash IP: ...`
+5. Theo dõi RAM/CPU trong **Metrics** ít nhất vài chu kỳ. Ổn định mới lặp lại cho `autotik-lite-2`.
+
+### Cách 2: Proxy HTTP có xác thực (`AUTOTIK_PROXY_URL`)
+
+Nếu bạn đã dùng Tailscale gốc của Northflank (hoặc đặt proxy HTTP có mật khẩu ở PC, chỉ bind vào IP Tailscale `100.x.y.z` — **tuyệt đối không bind `0.0.0.0` và không mở cổng router**), chỉ cần đặt các biến sau (giữ `AUTOTIK_TS_ENABLED` tắt):
+
+| Biến | Loại | Mô tả |
+| --- | --- | --- |
+| `AUTOTIK_PROXY_URL` | Secret | Dạng `http://host:port`, `https://host:port` hoặc `socks5://host:port` (không nhúng `user:pass@` vào URL) |
+| `AUTOTIK_PROXY_USER` | Secret | Tên đăng nhập (chỉ hỗ trợ cho `http`/`https`, không dùng với `socks5`) |
+| `AUTOTIK_PROXY_PASS` | Secret | Mật khẩu tương ứng |
+| `AUTOTIK_PROXY_BYPASS` | Env | Mặc định để trống (fail-closed) |
+
+### Thu hồi quyền và Rollback
+
+- **Thu hồi khẩn cấp:** vào **Tailscale Admin Console → Machines** chọn `Disable`/`Remove` thiết bị `autotik-lite` / `autotik-lite-2`, hoặc thu hồi Auth Key tại **Settings → Keys**.
+- **Rollback về cấu hình ban đầu:** đặt `AUTOTIK_TS_ENABLED=0` (hoặc xóa các biến `AUTOTIK_TS_*` và `AUTOTIK_PROXY_*`) trên Northflank rồi triển khai lại. Không cần xóa `/app/data`, thống kê ngày, Redis, Discord hay Telegram. Nếu muốn dừng vĩnh viễn Tailscale, có thể xóa riêng thư mục `/app/data/tailscale` trong Shell của pod.
+
+---
+
+## Liveness Check trên Northflank
 
 Docker bật sẵn `AUTOTIK_HEARTBEAT=1`. Vòng lặp điều phối ghi nhịp vào `/tmp/autotik-heartbeat` trong từng container khoảng 15 giây một lần, kể cả khi đang chờ lịch hoặc tạm dừng tác vụ. Không cần volume, cổng mạng hay Telegram để kiểm tra. Mỗi lần chạy `--test` đều bỏ qua việc ghi nhịp.
 
@@ -349,7 +422,7 @@ docker compose ps
 docker compose logs -f --tail=100
 ```
 
-Compose chuyển các biến tùy chọn `AUTOTIK_SITE`, `AUTOTIK_ADBLOCK`, `AUTOTIK_REDIS_URL`, `SERVICE_NAME`, `DISCORD_WEBHOOK_URL`, `DISCORD_ALERTS_WEBHOOK_URL`, `DISCORD_DAILY_WEBHOOK_URL`, `DISCORD_LOGS_WEBHOOK_URL`, `DISCORD_ENABLED`, `TG_ENABLED`, `TG_STALL_MINUTES`, `TG_BOT_TOKEN` và `TG_CHAT_ID` từ môi trường hoặc tệp `.env` cục bộ. Sau khi sửa biến, chạy `docker compose up -d --force-recreate`. Không đưa `.env` vào Git.
+Compose chuyển các biến tùy chọn `AUTOTIK_SITE`, `AUTOTIK_ADBLOCK`, `AUTOTIK_WEB_MODE`, `AUTOTIK_PROXY_URL`, `AUTOTIK_PROXY_USER`, `AUTOTIK_PROXY_PASS`, `AUTOTIK_PROXY_BYPASS`, `AUTOTIK_TS_ENABLED`, `AUTOTIK_TS_AUTHKEY`, `AUTOTIK_TS_EXIT_NODE`, `AUTOTIK_TS_TAGS`, `AUTOTIK_TS_HOSTNAME`, `AUTOTIK_TS_HTTP_PORT`, `AUTOTIK_TS_SOCKS_PORT`, `AUTOTIK_REDIS_URL`, `SERVICE_NAME`, `DISCORD_WEBHOOK_URL`, `DISCORD_ALERTS_WEBHOOK_URL`, `DISCORD_DAILY_WEBHOOK_URL`, `DISCORD_LOGS_WEBHOOK_URL`, `DISCORD_ENABLED`, `TG_ENABLED`, `TG_STALL_MINUTES`, `TG_BOT_TOKEN` và `TG_CHAT_ID` từ môi trường hoặc tệp `.env` cục bộ. Sau khi sửa biến, chạy `docker compose up -d --force-recreate`. Không đưa `.env` vào Git.
 
 Nhấn `Ctrl+C` để thoát màn hình log. Container vẫn chạy nền. Dùng hai lệnh sau để kiểm tra popup gần đây.
 

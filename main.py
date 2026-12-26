@@ -683,6 +683,111 @@ def web_mode(show=False):
     return mode or ("normal" if show else "ultra")
 
 
+def proxy_config():
+    """Return Playwright-only proxy settings. Never leak host, IP or credentials in errors/logs."""
+    raw = (os.getenv("AUTOTIK_PROXY_URL") or "").strip()
+    user = os.getenv("AUTOTIK_PROXY_USER") or ""
+    password = os.getenv("AUTOTIK_PROXY_PASS") or ""
+    if not raw:
+        if user or password:
+            raise ValueError("Đã đặt AUTOTIK_PROXY_USER/PASS nhưng thiếu AUTOTIK_PROXY_URL")
+        return None
+    if any(ch.isspace() or ord(ch) < 32 for ch in raw):
+        raise ValueError("AUTOTIK_PROXY_URL chứa ký tự không hợp lệ")
+    try:
+        parsed = urlparse(raw)
+        scheme = (parsed.scheme or "").lower()
+        host = parsed.hostname
+        port = parsed.port
+    except ValueError:
+        raise ValueError("AUTOTIK_PROXY_URL không hợp lệ") from None
+    if scheme not in ("http", "https", "socks5", "socks5h"):
+        raise ValueError("AUTOTIK_PROXY_URL chỉ hỗ trợ http, https, socks5 hoặc socks5h")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("Không nhúng user/pass vào AUTOTIK_PROXY_URL; dùng AUTOTIK_PROXY_USER và AUTOTIK_PROXY_PASS")
+    if parsed.path not in ("", "/") or parsed.query or parsed.fragment or not host or port is None:
+        raise ValueError("AUTOTIK_PROXY_URL phải có dạng scheme://host:port")
+    if not 1 <= port <= 65535:
+        raise ValueError("Cổng trong AUTOTIK_PROXY_URL phải nằm trong khoảng 1-65535")
+    if bool(user) != bool(password):
+        raise ValueError("Cần đặt cả AUTOTIK_PROXY_USER và AUTOTIK_PROXY_PASS")
+    if scheme in ("socks5", "socks5h"):
+        if user or password:
+            raise ValueError("Chromium không hỗ trợ xác thực user/pass trực tiếp trên SOCKS5; dùng proxy HTTP/HTTPS")
+        # Chromium resolves hostnames remotely over socks5://.
+        scheme = "socks5"
+    netloc = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+    cfg = {"server": f"{scheme}://{netloc}"}
+    if user:
+        cfg["username"] = user
+        cfg["password"] = password
+    bypass = (os.getenv("AUTOTIK_PROXY_BYPASS") or "").strip()
+    if bypass:
+        cfg["bypass"] = bypass
+    return cfg
+
+
+def redact_proxy_text(text):
+    """Strip configured proxy host, IP or credentials from error strings before logging."""
+    result = str(text or "")
+    raw = (os.getenv("AUTOTIK_PROXY_URL") or "").strip()
+    secrets_list = [os.getenv("AUTOTIK_PROXY_USER") or "", os.getenv("AUTOTIK_PROXY_PASS") or ""]
+    if raw:
+        secrets_list.append(raw)
+        with suppress(ValueError):
+            parsed = urlparse(raw)
+            if parsed.hostname:
+                secrets_list.append(parsed.hostname)
+    for secret in sorted({s for s in secrets_list if len(s) >= 2}, key=len, reverse=True):
+        result = result.replace(secret, "[ẩn]")
+    return result
+
+
+def check_proxy():
+    """Probe egress via AUTOTIK_PROXY_URL without printing raw IP addresses or secrets."""
+    cfg = proxy_config()
+    if not cfg:
+        print("Proxy: tắt (chưa đặt AUTOTIK_PROXY_URL)", flush=True)
+        return 1
+    parsed = urlparse(cfg["server"])
+    url = "https://api.ipify.org?format=json"
+    try:
+        direct_ip = None
+        with suppress(Exception):
+            with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "AutoTik-Lite/1.0"}), timeout=8) as r:
+                direct_ip = json.loads(r.read().decode("utf8")).get("ip")
+        if parsed.scheme in ("http", "https"):
+            proxy_url = cfg["server"]
+            if cfg.get("username"):
+                from urllib.parse import quote
+                user = quote(cfg["username"], safe="")
+                pw = quote(cfg["password"], safe="")
+                proxy_url = f"{parsed.scheme}://{user}:{pw}@{parsed.netloc}"
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url}))
+            with opener.open(urllib.request.Request(url, headers={"User-Agent": "AutoTik-Lite/1.0"}), timeout=10) as r:
+                proxied_ip = json.loads(r.read().decode("utf8")).get("ip")
+        else:
+            async def probe_socks():
+                async with async_playwright() as pw:
+                    browser = await pw.chromium.launch(headless=True, proxy=cfg)
+                    try:
+                        page = await browser.new_page()
+                        await page.goto(url, timeout=12000)
+                        return json.loads(await page.inner_text("body")).get("ip")
+                    finally:
+                        await browser.close()
+            proxied_ip = asyncio.run(probe_socks())
+        if not isinstance(proxied_ip, str) or not proxied_ip.strip():
+            raise ValueError("Phản hồi IP không hợp lệ")
+        digest = hashlib.sha256(proxied_ip.strip().encode("utf8")).hexdigest()[:12]
+        diff = "KHÔNG XÁC ĐỊNH" if not direct_ip else ("CÓ" if proxied_ip.strip() != direct_ip.strip() else "KHÔNG")
+        print(f"Proxy: OK ({parsed.scheme} · ẩn địa chỉ) · Khác IP trực tiếp: {diff} · Hash IP: {digest}", flush=True)
+        return 0
+    except Exception as exc:
+        print(f"Proxy: LỖI KẾT NỐI ({type(exc).__name__})", flush=True)
+        return 1
+
+
 def jobs(cfg, show=False):
     result=[]
     for service in PATHS:
@@ -738,6 +843,9 @@ async def launch(pw, cfg, folder, show=False, test=False):
                     reduced_motion="reduce",
                     args=["--num-raster-threads=1", "--js-flags=--optimize-for-size",
                           "--disable-smooth-scrolling", "--mute-audio", "--disable-gpu"])
+    proxy = None if test else proxy_config()
+    if proxy:
+        opts["proxy"] = proxy
     domains = () if test else ad_domains()
     if domains:
         # Network.setBlockedURLs covers resources, not top-level navigations.
@@ -1032,8 +1140,9 @@ async def run_job(job, page, entry, folder, save_state, show, test, protect=None
         if test:
             raise
         readable = False
+        safe_err = redact_proxy_text(str(exc).split("\n")[0])[:140]
         reason = ("Trang không phản hồi khi đọc trạng thái" if isinstance(exc, asyncio.TimeoutError)
-                  else "Lỗi trang " + str(exc).split("\n")[0][:140])
+                  else "Lỗi trang " + safe_err)
         delay = 300 if isinstance(exc, RuntimeError) else 120
     finally:
         if readable and not page.is_closed():
@@ -1100,6 +1209,12 @@ async def coordinated_job(schedule, lease, job, page, entry, folder, save_state,
 async def run(pw, cfg, folder, show=False, test=False, schedule=None, heartbeat=None, discord=None):
     queue = jobs(cfg, show)
     log("Likes / Followers · AUTOTIK_WEB_MODE =", web_mode(show))
+    if not test:
+        proxy = proxy_config()
+        if proxy:
+            log("Proxy trình duyệt: bật (" + urlparse(proxy["server"]).scheme + " · ẩn địa chỉ · fail-closed)")
+        else:
+            log("Proxy trình duyệt: tắt")
     log("Website:", ", ".join(cfg["sites"]), "·", len(queue), "tác vụ · AdBlock:", "off (test)" if test else _adblock_mode())
     state_file = folder / "status.json"
     data = json.loads(state_file.read_text(encoding="utf8")) if state_file.exists() else {}
@@ -1260,7 +1375,14 @@ if __name__=="__main__":
     parser=argparse.ArgumentParser()
     parser.add_argument("--test",action="store_true",help="Kiểm tra bằng trang giả lập ngoại tuyến")
     parser.add_argument("--show",action="store_true",help="Hiện trình duyệt khi đến lịch chạy")
+    parser.add_argument("--check-proxy",action="store_true",help="Kiểm tra kết nối proxy trình duyệt (không in IP thô)")
     args=parser.parse_args()
+    if args.check_proxy:
+        try:
+            sys.exit(check_proxy())
+        except ValueError as err:
+            log("Không thể kiểm tra proxy:", err)
+            sys.exit(1)
     try:
         asyncio.run(main(args))
     except (KeyboardInterrupt, asyncio.CancelledError):

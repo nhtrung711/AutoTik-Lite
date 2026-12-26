@@ -7,6 +7,18 @@ services:
       - AUTOTIK_REDIS_URL
       - AUTOTIK_SITE
       - AUTOTIK_ADBLOCK
+      - AUTOTIK_WEB_MODE
+      - AUTOTIK_PROXY_URL
+      - AUTOTIK_PROXY_USER
+      - AUTOTIK_PROXY_PASS
+      - AUTOTIK_PROXY_BYPASS
+      - AUTOTIK_TS_ENABLED
+      - AUTOTIK_TS_AUTHKEY
+      - AUTOTIK_TS_EXIT_NODE
+      - AUTOTIK_TS_TAGS
+      - AUTOTIK_TS_HOSTNAME
+      - AUTOTIK_TS_HTTP_PORT
+      - AUTOTIK_TS_SOCKS_PORT
       - SERVICE_NAME
       - DISCORD_ENABLED
       - DISCORD_WEBHOOK_URL
@@ -24,7 +36,7 @@ services:
         max-file: "3"
     shm_size: 512mb
     stop_signal: SIGINT
-    stop_grace_period: 40s
+    stop_grace_period: 50s
     volumes:
       - state:/app/data
       - ./config.json:/app/config.json:ro
