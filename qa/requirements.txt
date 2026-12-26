@@ -1,0 +1,2 @@
+-r ../requirements.txt
+seleniumbase==4.60.5

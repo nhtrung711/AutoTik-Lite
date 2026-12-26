@@ -398,7 +398,38 @@ python -m unittest discover -s tests -v
 - Lệnh đầu chạy trên trang mô phỏng với thư mục tạm, không gửi yêu cầu thật tới website và không gửi tin nhắn Telegram hay Discord.
 - Lệnh thứ hai chạy [bộ kiểm thử](./tests). Bài tích hợp Redis cần biến `TEST_REDIS_URL` trỏ tới cơ sở dữ liệu thử nghiệm riêng.
 
-Bộ kiểm thử có **112 bài** khi bật Redis thử nghiệm. [Kiểm thử Cloudflare](./tests/test_cloudflare.py) dùng các khung mô phỏng ngoại tuyến để kiểm tra việc tạm dừng, tiếp tục, hết giờ, giữ lịch và chờ người dùng xác minh. [Kiểm thử xác minh](./tests/test_verification.py) mô phỏng phản hồi chậm, yêu cầu bảo mật trên sáu biểu mẫu và việc giữ lịch đã nhận. [Kiểm thử bốn kênh](./tests/test_channels.py) kiểm tra bố cục, phân luồng, giới hạn riêng, cảnh báo RAM và báo cáo qua nửa đêm. [Kiểm thử Discord](./tests/test_discord.py) dùng webhook giả lập để kiểm tra chuyển kênh, giới hạn API, phục hồi và tạo lại bảng. [Các bài kiểm tra Telegram](./tests/test_telegram_limits.py) giả lập chờ hơn 10 tiếng, khởi động lại, lỗi 429 liên tiếp, mất mạng, lỗi lưu tệp và phục hồi. Các bài kiểm tra bao gồm nhường lượt, lưu thời hạn, khôi phục trạng thái, đồng bộ Redis, heartbeat của vòng lặp điều phối, Telegram giả lập, cảnh báo, đọc cgroup, thống kê qua nửa đêm, giới hạn dữ liệu và kiểm tra cache bằng Chromium trên máy cục bộ. `--test` dùng trình mô phỏng riêng và tắt AdBlock. Kết quả ngoại tuyến không đo giới hạn CPU, RAM hay hoạt động của trang thật.
+Bộ kiểm thử có **129 bài** khi bật Redis thử nghiệm. [Kiểm thử Cloudflare](./tests/test_cloudflare.py) dùng các khung mô phỏng ngoại tuyến để kiểm tra việc tạm dừng, tiếp tục, hết giờ, giữ lịch và chờ người dùng xác minh. [Kiểm thử xác minh](./tests/test_verification.py) mô phỏng phản hồi chậm, yêu cầu bảo mật trên sáu biểu mẫu và việc giữ lịch đã nhận. [Kiểm thử bốn kênh](./tests/test_channels.py) kiểm tra bố cục, phân luồng, giới hạn riêng, cảnh báo RAM và báo cáo qua nửa đêm. [Kiểm thử Discord](./tests/test_discord.py) dùng webhook giả lập để kiểm tra chuyển kênh, giới hạn API, phục hồi và tạo lại bảng. [Các bài kiểm tra Telegram](./tests/test_telegram_limits.py) giả lập chờ hơn 10 tiếng, khởi động lại, lỗi 429 liên tiếp, mất mạng, lỗi lưu tệp và phục hồi. Các bài kiểm tra bao gồm nhường lượt, lưu thời hạn, khôi phục trạng thái, đồng bộ Redis, heartbeat của vòng lặp điều phối, Telegram giả lập, cảnh báo, đọc cgroup, thống kê qua nửa đêm, giới hạn dữ liệu và kiểm tra cache bằng Chromium trên máy cục bộ. `--test` dùng trình mô phỏng riêng và tắt AdBlock. Kết quả ngoại tuyến không đo giới hạn CPU, RAM hay hoạt động của trang thật.
+
+### Kiểm thử giao diện bằng SeleniumBase
+
+[Bộ kiểm tra SeleniumBase](qa/sb_smoke.py) dùng trình duyệt Chrome hoặc Chromium qua WebDriver để kiểm tra chéo mã ghép từ `main.jobs()`. Đây là bộ thử tùy chọn cho máy phát triển. Container Northflank tiếp tục chạy Playwright với các gói trong `requirements.txt`.
+
+Từ thư mục gốc, tạo môi trường riêng với Python 3.12 và cài [các gói kiểm thử](qa/requirements.txt).
+
+```sh
+python -m venv .venv-sb
+```
+
+Kích hoạt bằng `.\.venv-sb\Scripts\Activate.ps1` trong PowerShell hoặc `source .venv-sb/bin/activate` trên Linux, sau đó chạy
+
+```sh
+python -m pip install -r qa/requirements.txt
+python -m pytest qa/sb_smoke.py --headless -q --html=seleniumbase.html --self-contained-html
+```
+
+Máy cần có Chrome hoặc Chromium. Nếu dùng Chromium trên Debian, thêm `--binary-location=/usr/bin/chromium` vào lệnh pytest. Khi chạy lần đầu, SeleniumBase có thể tải ChromeDriver. Để chuẩn bị cho máy ngoại tuyến, cài trước driver khớp phiên bản trình duyệt và thêm vào PATH.
+
+Mở `seleniumbase.html` để xem kết quả từng trường hợp. Lọc bằng `-k notification`, `-k timer` hoặc `-k web_mode` nếu cần kiểm tra riêng.
+
+| Số bài | Hành vi được kiểm tra |
+| --- | --- |
+| 6 | Thay phần tử đếm ngược trên cả ba tác vụ và hai tên miền mô phỏng |
+| 4 | Giữ nguyên hộp thoại khác, chờ nút được bật rồi chọn đúng “Not now” trong lời mời thông báo của Likes và Followers |
+| 9 | Kiểm tra CSS của ba chế độ trên ba tác vụ, bao gồm việc Views giữ giao diện gốc |
+
+Bộ thử chỉ mở trang tạm trên `127.0.0.1` và truyền URL mô phỏng vào mã JavaScript trong phạm vi kiểm thử. Trang chặn kết nối ra ngoài bằng Content Security Policy. Các bài thử dùng dữ liệu giả và không cần tài khoản, Redis, proxy hoặc webhook. Kết quả chỉ xác nhận hành vi trên trang mẫu. Kiểm tra triển khai, mạng và giới hạn tài nguyên cần thực hiện riêng.
+
+Tham khảo [SeleniumBase](https://github.com/seleniumbase/SeleniumBase) và [tài liệu chạy pytest](https://seleniumbase.io/help_docs/customizing_test_runs/).
 
 ### Dùng script riêng
 
