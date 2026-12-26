@@ -1,6 +1,6 @@
 # AutoTik-Lite
 
-AutoTik-Lite dùng Python 3.10+ và Playwright để quản lý ba tác vụ `follow`, `likes` và `views` trên **TikFollowers** và **TikFames**. Mỗi cặp website và tác vụ có lịch chạy riêng. Với `max_pages = 1`, mỗi tiến trình chỉ xử lý một tác vụ tại một thời điểm và tự đóng trình duyệt khi tất cả tác vụ đang chờ để tiết kiệm RAM.
+AutoTik-Lite dùng SeleniumBase trong Docker và Playwright cho bản Windows để quản lý ba tác vụ `follow`, `likes` và `views` trên **TikFollowers** và **TikFames**. Mỗi cặp website và tác vụ có lịch chạy riêng. Với `max_pages = 1`, mỗi tiến trình chỉ xử lý một tác vụ tại một thời điểm và tự đóng trình duyệt khi tất cả tác vụ đang chờ để tiết kiệm RAM.
 
 [Northflank](#northflank) · [Proxy IP nhà (Tailscale)](#proxy-ip-nhà-qua-tailscale) · [Liveness Check](#liveness-check-trên-northflank) · [Discord](#discord-và-telegram-dự-phòng) · [Telegram](#theo-dõi-qua-telegram) · [Cảnh báo](#cảnh-báo-tác-vụ-chậm) · [Tài nguyên và thống kê ngày](#tài-nguyên-và-thống-kê-ngày) · [Cấu hình](#cấu-hình) · [AdBlock](#adblock) · [Đọc log](#đọc-log) · [Chờ Cloudflare](#chờ-cloudflare) · [Chẩn đoán popup](#chẩn-đoán-popup) · [Kiểm thử](#kiểm-thử) · [Docker Compose](#docker-compose) · [Windows](#windows)
 
@@ -9,6 +9,26 @@ AutoTik-Lite dùng Python 3.10+ và Playwright để quản lý ba tác vụ `fo
 ## Northflank
 
 Phương án vận hành chính sử dụng hai dịch vụ nền `autotik-lite` và `autotik-lite-2`. Sau khi các dịch vụ khởi động thành công, bạn có thể tắt máy cá nhân mà không cần chạy thêm Azure hay Windows.
+
+### Trình duyệt chính cho cả hai dịch vụ
+
+[Dockerfile](Dockerfile) đặt `AUTOTIK_BROWSER_ENGINE=seleniumbase` cho cả `autotik-lite` và `autotik-lite-2`. [sb_runtime.py](sb_runtime.py) chạy SeleniumBase Driver ở chế độ WebDriver tiêu chuẩn với Chromium và ChromeDriver cùng phiên bản từ Debian. Image dùng [requirements-server.txt](requirements-server.txt), không cài Playwright. Không ghi đè biến engine trên Northflank. Giữ `browser` bằng `chromium` trong config.
+
+- Mỗi bộ điều phối tạo một trình duyệt khi cần, tái sử dụng tab rồi đóng khi rảnh. Lệnh WebDriver chạy tuần tự trên một luồng riêng để tránh đổi nhầm tab và giữ vòng lặp heartbeat hoạt động. Trạng thái chung vẫn nằm trong `/app/data`.
+- Giữ bước chờ xác minh thủ công. Tác vụ không thao tác vào ô xác minh. Địa chỉ trang được kiểm tra lại trước khi đọc hoặc ghép script.
+- Docker không hỗ trợ proxy yêu cầu tên đăng nhập và mật khẩu riêng. Nếu phát hiện hai biến này, trình duyệt sẽ từ chối khởi động. Không có cơ chế thử lại bằng kết nối trực tiếp. Bộ lọc tên miền và chặn popup dùng chức năng của Chromium, khác cơ chế theo dõi tab popup của Playwright.
+- Môi trường Windows sử dụng bộ cài và đường chạy Playwright cũ. Các bài thử Playwright cục bộ không thay cho kiểm thử image.
+
+**Triển khai**. Kiểm tra dung lượng và sao lưu volume của từng dịch vụ trước khi thay phiên bản Chromium. Build lại từ Dockerfile, kiểm tra SHA và log từng dịch vụ. Dòng `Browser engine: SeleniumBase / Chromium` xác nhận lựa chọn backend. Xác nhận thêm dòng Website, trạng thái mở trang, heartbeat, bộ nhớ và số lần khởi động lại. Nếu gặp lỗi, khôi phục image trước đó và volume tương ứng. Chỉ đổi biến môi trường sẽ không cài Playwright vào image mới.
+
+**Thử image khi không có mạng ngoài**. Chạy các lệnh sau ở thư mục gốc bằng shell hỗ trợ chuyển hướng stdin. Dữ liệu thử nằm trong thư mục tạm.
+
+```sh
+docker build -t autotikl:sb .
+docker run --rm --network=none -e AUTOTIK_SITE=tikfollowers.com autotikl:sb python main.py --test
+docker run --rm --network=none -e AUTOTIK_SITE=tikfames.com autotikl:sb python main.py --test
+docker run --rm --network=none -i autotikl:sb python - <qa/sb_runtime_check.py
+```
 
 ### Likes và Followers trên Northflank
 
@@ -53,7 +73,7 @@ Bảng dưới đây minh họa cách chia đều 6 tác vụ (khi bật đủ 3
 
 ## Proxy IP nhà qua Tailscale
 
-Tính năng này **mặc định tắt** để giữ nguyên hành vi và mức RAM của các bản triển khai hiện tại. Khi bật, **chỉ lưu lượng trình duyệt Playwright** đi qua kết nối mã hóa Tailscale về IP nhà trên PC Windows (không mở cổng router, không cần IP tĩnh, tương thích CGNAT). **Redis, Discord, Telegram và Heartbeat vẫn kết nối trực tiếp từ Northflank** nên cảnh báo vẫn hoạt động cả khi PC tắt hoặc mất mạng.
+Tính năng này **mặc định tắt** để giữ nguyên hành vi và mức RAM của các bản triển khai hiện tại. Khi bật, **chỉ lưu lượng trình duyệt** đi qua kết nối mã hóa Tailscale về IP nhà trên PC Windows (không mở cổng router, không cần IP tĩnh, tương thích CGNAT). **Redis, Discord, Telegram và Heartbeat vẫn kết nối trực tiếp từ Northflank** nên cảnh báo vẫn hoạt động cả khi PC tắt hoặc mất mạng.
 
 > **Lưu ý quan trọng:**
 > - **Giữ nguyên cơ chế xác minh bảo mật Cloudflare** — kết quả thực tế trên `autotik-lite` (đã xác nhận `Proxy: OK · Khác IP trực tiếp: CÓ`) vẫn gặp `Please complete the security check` trên Chromium headless Linux. Khi website đòi xác minh thủ công liên tục trên headless, hãy chạy userscript PC v2.2.0 trên Edge thật hoặc `python main.py --show` trên máy có màn hình.
@@ -111,8 +131,8 @@ Nếu bạn đã dùng Tailscale gốc của Northflank (hoặc đặt proxy HTT
 | Biến | Loại | Mô tả |
 | --- | --- | --- |
 | `AUTOTIK_PROXY_URL` | Secret | Dạng `http://host:port`, `https://host:port` hoặc `socks5://host:port` (không nhúng `user:pass@` vào URL) |
-| `AUTOTIK_PROXY_USER` | Secret | Tên đăng nhập (chỉ hỗ trợ cho `http`/`https`, không dùng với `socks5`) |
-| `AUTOTIK_PROXY_PASS` | Secret | Mật khẩu tương ứng |
+| `AUTOTIK_PROXY_USER` | Secret | Chỉ dành cho Playwright cục bộ. Docker từ chối cấu hình có thông tin đăng nhập riêng. |
+| `AUTOTIK_PROXY_PASS` | Secret | Chỉ dành cho Playwright cục bộ |
 | `AUTOTIK_PROXY_BYPASS` | Env | Mặc định để trống (fail-closed) |
 
 ### Thu hồi quyền và Rollback
@@ -398,7 +418,38 @@ python -m unittest discover -s tests -v
 - Lệnh đầu chạy trên trang mô phỏng với thư mục tạm, không gửi yêu cầu thật tới website và không gửi tin nhắn Telegram hay Discord.
 - Lệnh thứ hai chạy [bộ kiểm thử](./tests). Bài tích hợp Redis cần biến `TEST_REDIS_URL` trỏ tới cơ sở dữ liệu thử nghiệm riêng.
 
-Bộ kiểm thử có **112 bài** khi bật Redis thử nghiệm. [Kiểm thử Cloudflare](./tests/test_cloudflare.py) dùng các khung mô phỏng ngoại tuyến để kiểm tra việc tạm dừng, tiếp tục, hết giờ, giữ lịch và chờ người dùng xác minh. [Kiểm thử xác minh](./tests/test_verification.py) mô phỏng phản hồi chậm, yêu cầu bảo mật trên sáu biểu mẫu và việc giữ lịch đã nhận. [Kiểm thử bốn kênh](./tests/test_channels.py) kiểm tra bố cục, phân luồng, giới hạn riêng, cảnh báo RAM và báo cáo qua nửa đêm. [Kiểm thử Discord](./tests/test_discord.py) dùng webhook giả lập để kiểm tra chuyển kênh, giới hạn API, phục hồi và tạo lại bảng. [Các bài kiểm tra Telegram](./tests/test_telegram_limits.py) giả lập chờ hơn 10 tiếng, khởi động lại, lỗi 429 liên tiếp, mất mạng, lỗi lưu tệp và phục hồi. Các bài kiểm tra bao gồm nhường lượt, lưu thời hạn, khôi phục trạng thái, đồng bộ Redis, heartbeat của vòng lặp điều phối, Telegram giả lập, cảnh báo, đọc cgroup, thống kê qua nửa đêm, giới hạn dữ liệu và kiểm tra cache bằng Chromium trên máy cục bộ. `--test` dùng trình mô phỏng riêng và tắt AdBlock. Kết quả ngoại tuyến không đo giới hạn CPU, RAM hay hoạt động của trang thật.
+Bộ kiểm thử có **129 bài** khi bật Redis thử nghiệm. [Kiểm thử Cloudflare](./tests/test_cloudflare.py) dùng các khung mô phỏng ngoại tuyến để kiểm tra việc tạm dừng, tiếp tục, hết giờ, giữ lịch và chờ người dùng xác minh. [Kiểm thử xác minh](./tests/test_verification.py) mô phỏng phản hồi chậm, yêu cầu bảo mật trên sáu biểu mẫu và việc giữ lịch đã nhận. [Kiểm thử bốn kênh](./tests/test_channels.py) kiểm tra bố cục, phân luồng, giới hạn riêng, cảnh báo RAM và báo cáo qua nửa đêm. [Kiểm thử Discord](./tests/test_discord.py) dùng webhook giả lập để kiểm tra chuyển kênh, giới hạn API, phục hồi và tạo lại bảng. [Các bài kiểm tra Telegram](./tests/test_telegram_limits.py) giả lập chờ hơn 10 tiếng, khởi động lại, lỗi 429 liên tiếp, mất mạng, lỗi lưu tệp và phục hồi. Các bài kiểm tra bao gồm nhường lượt, lưu thời hạn, khôi phục trạng thái, đồng bộ Redis, heartbeat của vòng lặp điều phối, Telegram giả lập, cảnh báo, đọc cgroup, thống kê qua nửa đêm, giới hạn dữ liệu và kiểm tra cache bằng Chromium trên máy cục bộ. `--test` dùng trình mô phỏng riêng và tắt AdBlock. Kết quả ngoại tuyến không đo giới hạn CPU, RAM hay hoạt động của trang thật.
+
+### Kiểm thử giao diện bằng SeleniumBase
+
+[Bộ kiểm tra SeleniumBase](qa/sb_smoke.py) dùng trình duyệt Chrome hoặc Chromium qua WebDriver để kiểm tra chéo mã ghép từ `main.jobs()`. Đây là bộ thử tùy chọn cho máy phát triển. Container Northflank chạy SeleniumBase trực tiếp với các gói trong `requirements-server.txt`.
+
+Từ thư mục gốc, tạo môi trường riêng với Python 3.12 và cài [các gói kiểm thử](qa/requirements.txt).
+
+```sh
+python -m venv .venv-sb
+```
+
+Kích hoạt bằng `.\.venv-sb\Scripts\Activate.ps1` trong PowerShell hoặc `source .venv-sb/bin/activate` trên Linux, sau đó chạy
+
+```sh
+python -m pip install -r qa/requirements.txt
+python -m pytest qa/sb_smoke.py --headless -q --html=seleniumbase.html --self-contained-html
+```
+
+Máy cần có Chrome hoặc Chromium. Nếu dùng Chromium trên Debian, thêm `--binary-location=/usr/bin/chromium` vào lệnh pytest. Khi chạy lần đầu, SeleniumBase có thể tải ChromeDriver. Để chuẩn bị cho máy ngoại tuyến, cài trước driver khớp phiên bản trình duyệt và thêm vào PATH.
+
+Mở `seleniumbase.html` để xem kết quả từng trường hợp. Lọc bằng `-k notification`, `-k timer` hoặc `-k web_mode` nếu cần kiểm tra riêng.
+
+| Số bài | Hành vi được kiểm tra |
+| --- | --- |
+| 6 | Thay phần tử đếm ngược trên cả ba tác vụ và hai tên miền mô phỏng |
+| 4 | Giữ nguyên hộp thoại khác, chờ nút được bật rồi chọn đúng “Not now” trong lời mời thông báo của Likes và Followers |
+| 9 | Kiểm tra CSS của ba chế độ trên ba tác vụ, bao gồm việc Views giữ giao diện gốc |
+
+Bộ thử chỉ mở trang tạm trên `127.0.0.1` và truyền URL mô phỏng vào mã JavaScript trong phạm vi kiểm thử. Trang chặn kết nối ra ngoài bằng Content Security Policy. Các bài thử dùng dữ liệu giả và không cần tài khoản, Redis, proxy hoặc webhook. Kết quả chỉ xác nhận hành vi trên trang mẫu. Kiểm tra triển khai, mạng và giới hạn tài nguyên cần thực hiện riêng.
+
+Tham khảo [SeleniumBase](https://github.com/seleniumbase/SeleniumBase) và [tài liệu chạy pytest](https://seleniumbase.io/help_docs/customizing_test_runs/).
 
 ### Dùng script riêng
 

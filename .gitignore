@@ -4,3 +4,12 @@ __pycache__/
 
 .env
 dist/
+
+# SeleniumBase / pytest
+.venv-sb/
+.pytest_cache/
+downloaded_files/
+latest_logs/
+archived_logs/
+seleniumbase.html
+last_report.html

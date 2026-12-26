@@ -34,6 +34,13 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
         await page.clock.install()
         await page.set_content(html)
         await main.read(page, job)
+        # Web Locks run asynchronously, outside the simulated page clock.
+        # Wait for the app to observe the disabled button before advancing time.
+        if "data-notify-ask" in html:
+            await page.wait_for_function(
+                "() => window.__autotikLiteRead(false, '').step === 'Chờ popup'",
+                timeout=5000,
+            )
         await page.clock.run_for(1200)
         return page
 
