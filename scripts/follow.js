@@ -1033,17 +1033,17 @@
 
     let lastPopupCloseAt = 0;
     function dismissPopup(text) {
-        const hasAd = /xem thêm nội dung|xem một quảng cáo ngắn/i.test(text);
+        const hasAd = /xem thêm nội dung|xem một quảng cáo ngắn|unlock more content|view a short ad/i.test(text);
         if (!hasAd) return false;
         const now = Date.now();
         if (now - lastPopupCloseAt < 2500) return false;
 
         const closeSelectors = [
             'button[aria-label="Close"]', 'button[aria-label="Đóng"]', 'button[aria-label="close"]',
-            'button.close', '.close-btn', '.modal-close', '[role="dialog"] button'
+            'button.close', '.close-btn', '.modal-close'
         ];
         for (const sel of closeSelectors) {
-            const btn = [...document.querySelectorAll(sel)].find(b => visible(b));
+            const btn = [...document.querySelectorAll(sel)].find(b => visible(b) && !/^(allow|not now)$/i.test(label(b)));
             if (btn) {
                 lastPopupCloseAt = now;
                 btn.click();
@@ -1058,6 +1058,7 @@
         filled = false; fillAt = 0;
         searched = false; searchAt = 0;
         chosen = false; chosenAt = 0; chooseAttempts = 0;
+        cfMountSince = 0;
         loadingState = null;
     }
 
@@ -1445,6 +1446,8 @@
                 return 1000;
             }
 
+            if (!searched && cfScriptPending(now)) return 400;
+
             const button = searchButton(inputProbe);
             if (button && !enabled(button)) {
                 setStep('Tìm tài khoản', 'Chờ nút tìm khả dụng');
@@ -1551,7 +1554,7 @@
         addLog(`Bắt đầu trên ${location.hostname}`, 'ok');
         observer.observe(document.body, {
             subtree: true, childList: true, characterData: true,
-            attributes: true, attributeFilter: ['hidden', 'disabled', 'aria-disabled', 'aria-busy', 'open', 'role', 'aria-hidden',
+            attributes: true, attributeFilter: ['hidden', 'disabled', 'aria-disabled', 'aria-busy', 'src', 'open', 'role', 'aria-hidden',
                 'aria-modal', 'data-countdown', 'inert', 'class', 'style']
         });
         schedule(350);

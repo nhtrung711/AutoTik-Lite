@@ -97,7 +97,7 @@ Tính năng này **mặc định tắt** để giữ nguyên hành vi và mức 
 3. Triển khai lại service. Trong **Logs**, kiểm tra có dòng:
    - `[Tailscale] Đã bật userspace exit node (ẩn địa chỉ · chặn LAN)`
    - `Proxy trình duyệt: bật (http · ẩn địa chỉ · fail-closed)`
-4. Trong **Shell** của pod, chạy kiểm tra không in IP thô:
+4. Trong **Shell** của pod, chạy kiểm tra không in IP thô (tự nhận cổng `1056` khi bật `AUTOTIK_TS_ENABLED=1`):
    ```sh
    python main.py --check-proxy
    ```

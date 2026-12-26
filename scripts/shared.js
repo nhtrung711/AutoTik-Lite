@@ -226,9 +226,24 @@
     // Read only the visible verification UI. Never interact with a challenge.
     const cfSelector = 'iframe[src^="https://challenges.cloudflare.com/"],' +
         'iframe[title*="cloudflare security" i],.cf-turnstile';
-    let cfSample = '', cfSampleAt = 0, cfElement = null, cfPause = null;
+    const CF_SCRIPT_GRACE_MS = 2_500;
+    let cfSample = '', cfSampleAt = 0, cfElement = null, cfPause = null, cfMountSince = 0;
     function cfWidget() {
         return [...document.querySelectorAll(cfSelector)].find(visible);
+    }
+
+    function cfScriptPending(now) {
+        if (cfWidget()) return false;
+        if (!document.querySelector('script[src*="challenges.cloudflare.com/turnstile"]')) {
+            cfMountSince = 0;
+            return false;
+        }
+        cfMountSince ||= now;
+        if (now - cfMountSince < CF_SCRIPT_GRACE_MS) {
+            setStep('Chờ Cloudflare', 'Đang kiểm tra khung xác minh…');
+            return true;
+        }
+        return false;
     }
 
     function sampleCloudflare(state) {
@@ -247,6 +262,7 @@
         if (limitSince) limitSince += ms;
         if (readySince) readySince += ms;
         if (terminalAt) terminalAt += ms;
+        if (cfMountSince) cfMountSince += ms;
         if (loadingState) loadingState.since += ms;
         if (memBreakUntil) memBreakUntil += ms;
         if (memBreakTried) memBreakTried += ms;

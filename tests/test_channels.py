@@ -121,6 +121,7 @@ class ChannelTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("90 giây", self.calls[0][2]["embeds"][0]["description"])
         self.assertIsNone(self.primary.mid)
         entry["cf_notice"] = "manual"
+        self.board.next_discord = 0
         await self.channels.cloudflare()
         self.assertEqual(len(self.calls), 2)
 

@@ -1131,6 +1131,7 @@
         filled = false; fillAt = 0;
         searched = false; searchAt = 0;
         submitted = false;
+        cfMountSince = 0;
         loadingState = null;
     }
 
@@ -1382,6 +1383,7 @@
                 setStep('Link khác video đã chọn','Kiểm tra ô nhập hoặc đổi link trong mục Video','warn');
                 return 2000;
             }
+            if (!searched && cfScriptPending(now)) return 400;
             const button=searchButton(inputProbe);
             const form=inputProbe.closest('form');
             const canSubmit=!button && form && typeof form.requestSubmit==='function' &&
@@ -1476,7 +1478,7 @@
         addLog(`Bắt đầu trên ${location.hostname}`, 'ok');
         observer.observe(document.body, {
             subtree: true, childList: true, characterData: true,
-            attributes: true, attributeFilter: ['hidden', 'disabled', 'aria-disabled', 'aria-busy', 'open', 'role', 'aria-hidden',
+            attributes: true, attributeFilter: ['hidden', 'disabled', 'aria-disabled', 'aria-busy', 'src', 'open', 'role', 'aria-hidden',
                 'aria-modal', 'data-countdown', 'inert', 'class', 'style']
         });
         schedule(350);

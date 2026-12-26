@@ -187,13 +187,18 @@ class Channels:
         if not pending:
             return
         hook = self.hooks.get("alerts", self.primary)
-        if time.monotonic() < hook.retry_at:
+        now = time.monotonic()
+        if now < hook.retry_at:
+            return
+        if hook is self.primary and now < self.board.next_discord:
             return
         lines = [f"**{self.name}** · Cloudflare"]
         for key, mode in sorted(pending.items()):
             detail = "Cần xác minh thủ công" if mode == "manual" else "Chưa thấy xác minh hoàn tất sau 90 giây"
             lines.append(f"🔐 **{key}** · {detail}")
         lines.append("Kiểm tra trong chính trình duyệt đang chạy tác vụ. Không gửi mã xác minh qua Discord.")
+        if hook is self.primary:
+            self.board.next_discord = now + 15.0
         if await asyncio.to_thread(hook.send, "\n".join(lines), 0xFEE75C, alert=True):
             self.cf_sent.update(pending)
 

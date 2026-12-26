@@ -36,6 +36,7 @@ PAUSE = 5
 IDLE_LIMIT = 120
 SECURITY_RECHECK = 15 * 60
 CLOUDFLARE_WAIT = 90
+CLOUDFLARE_SETTLE = 3.0
 MAX_TURN_RELOADS = 3
 HARD_LIMIT = 720
 READ_LIMIT = 15
@@ -643,12 +644,13 @@ BRIDGE = r"""
             }
         }
         if(saveNow){accountTime();flush();}
-        if (liteMode && (typeof webMode === 'undefined' || webMode !== 'normal') &&
+        if (liteMode && __autoTikWebMode !== 'normal' &&
             !saveNow && lastMotionStep !== currentStep) {
             lastMotionStep = currentStep;
             for (const animation of document.getAnimations()) {
                 if (animation instanceof CSSAnimation && animation.playState === 'running' &&
-                    animation.effect?.getTiming().iterations === Infinity) animation.pause();
+                    animation.effect?.getTiming().iterations === Infinity &&
+                    !animation.effect?.target?.closest?.('form,dialog,[role="dialog"],a,button')) animation.pause();
             }
         }
         const wait = currentStatus.match(/^Chờ lượt tiếp theo · ([0-9]+):([0-9]{2})$/);
@@ -744,8 +746,12 @@ def redact_proxy_text(text):
 
 
 def check_proxy():
-    """Probe egress via AUTOTIK_PROXY_URL without printing raw IP addresses or secrets."""
+    """Probe egress via AUTOTIK_PROXY_URL (or loopback Tailscale port) without printing raw IP addresses."""
     cfg = proxy_config()
+    if not cfg and discord_notify.enabled("AUTOTIK_TS_ENABLED", False):
+        port_raw = (os.getenv("AUTOTIK_TS_HTTP_PORT") or "1056").strip()
+        if port_raw.isdigit() and 1024 <= int(port_raw) <= 65535:
+            cfg = {"server": f"http://127.0.0.1:{int(port_raw)}"}
     if not cfg:
         print("Proxy: tắt (chưa đặt AUTOTIK_PROXY_URL)", flush=True)
         return 1
@@ -1048,7 +1054,9 @@ async def watch(item, entry, save_state, show, test):
             before = item.get("turn_reloads", 0)
             changed = observe(item, entry, status, now, time.time())
             cf = status.get("cloudflare")
-            if cf and "due" not in item and not item.get("confirmed"):
+            cf_active = cf in ("waiting", "manual")
+            if cf_active and "due" not in item and not item.get("confirmed"):
+                item.pop("cf_settle_until", None)
                 started = item.setdefault("cf_start", now)
                 manual = cf == "manual"
                 if manual or now - started >= CLOUDFLARE_WAIT:
@@ -1061,17 +1069,20 @@ async def watch(item, entry, save_state, show, test):
                         item["popup_seen"] = True
             elif item.pop("cf_start", None) is not None:
                 item["changed"] = now
+                item["cf_settle_until"] = now + CLOUDFLARE_SETTLE
                 entry.pop("cf_notice", None)
                 entry.pop("security_required", None)
                 changed = True
-                log(job["key"], "[Cloudflare] Đã hết trạng thái chờ, đọc lại trang")
-            if status["step"] == "Xác minh / Popup":
+                log(job["key"], "[Cloudflare] Đã hết trạng thái chờ, chờ trang ổn định 3s")
+            settling = (not show and not cf_active and "due" not in item
+                        and not item.get("confirmed") and now < item.get("cf_settle_until", 0))
+            if status["step"] == "Xác minh / Popup" and not settling:
                 item["popup_seen"] = True
                 if not item.get("popup_logged"):
                     item["after_ok"] = bool(item.get("confirmed"))
                     report_popup(item.get("folder"), job, status.get("popup"), item["after_ok"])
                     item["popup_logged"] = True
-            else:
+            elif status["step"] != "Xác minh / Popup":
                 item["popup_logged"] = False
             if changed:
                 if item.get("turn_reloads", 0) > before:
@@ -1091,14 +1102,14 @@ async def watch(item, entry, save_state, show, test):
                 item["protected"] = item["due"]
             if status["paused"] and not show:
                 return "Đã dừng trong badge, mở chế độ xem để tiếp tục"
-            if cf and not show:
+            if cf_active and not show:
                 if "due" in item or item.get("confirmed"):
                     return "Chờ lượt tiếp theo" if "due" in item else "Đã xác nhận"
                 if item.get("security_required"):
                     return "Cloudflare cần xác minh" if manual else "Chờ Cloudflare quá 90s"
             if not show and status["step"] == "Tìm kiếm quá hạn":
                 return "Tìm kiếm quá 45s, nhường lượt"
-            if not show and status["step"] == "Xác minh / Popup":
+            if not show and status["step"] == "Xác minh / Popup" and not settling:
                 # Only an explicit verification request warrants a longer wait.
                 popup = status.get("popup")
                 if (isinstance(popup, dict) and popup.get("securityRequired") is True
@@ -1159,7 +1170,7 @@ async def run_job(job, page, entry, folder, save_state, show, test, protect=None
             reason = "Chờ lượt tiếp theo"
         if item.get("security_required") and not item.get("confirmed") and "due" not in item:
             entry["security_required"] = True
-        elif reason != "Đã dừng":
+        elif readable and reason != "Đã dừng":
             entry.pop("security_required", None)
             if "cf_start" not in item or item.get("confirmed") or "due" in item:
                 entry.pop("cf_notice", None)
