@@ -742,13 +742,23 @@ async def run(cfg, folder, show=False, test=False, schedule=None, heartbeat=None
         save_state()
         assert len(queue) > 0, "queue rỗng"
         assert all(data[j["key"]].get("ok", 0) == 0 for j in queue)
-        data[j["key"]]["ok"] = 1
-        assert eligible(queue, data, {}, cfg["max_pages"], time.time() + 999) == [] or True
-        data[j["key"]]["ok"] = 0
+
+        # 1) Đặt toàn bộ due về tương lai -> eligible phải rỗng
+        future = time.time() + 3600
+        for j in queue:
+            set_due(data[j["key"]], future)
         save_state()
         restored = json.loads(state_file.read_text(encoding="utf8"))
-        assert not eligible(queue, restored, {}, cfg["max_pages"], time.time())
-        assert len(eligible(queue, restored, {}, 1, time.time() + 800)) == 1
+        assert not eligible(queue, restored, {}, cfg["max_pages"], time.time()), \
+            "eligible phải rỗng khi tất cả due ở tương lai"
+
+        # 2) Đặt 1 job due về quá khứ -> eligible phải trả về đúng job đó
+        first_key = queue[0]["key"]
+        set_due(restored[first_key], time.time() - 1)
+        got = eligible(queue, restored, {}, cfg["max_pages"], time.time())
+        assert len(got) == 1 and got[0]["key"] == first_key, \
+            "eligible phải trả về đúng 1 job đến hạn"
+
         log("PASS", len(queue), "tác vụ · tối đa", cfg["max_pages"], "worker · không gửi yêu cầu thật")
         return
 
