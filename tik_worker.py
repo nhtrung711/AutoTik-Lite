@@ -1,9 +1,8 @@
 """tik_worker.py - HTTP worker + Turnstile solver, port từ tik.py.
-Không dùng Playwright. Chỉ dùng urllib + nodriver/SeleniumBase/CapSolver.
+Không dùng Playwright. Có hỗ trợ proxy (Tailscale exit node qua AUTOTIK_PROXY_URL).
 """
 import asyncio
 import http.cookiejar
-import importlib.util
 import json
 import os
 import random
@@ -16,6 +15,7 @@ import urllib.parse
 import urllib.request
 from datetime import datetime
 
+# ================= Site / path / kind mapping =================
 SITES = {
     "tikfollowers": {
         "name": "tikfollowers.com",
@@ -66,8 +66,6 @@ KIND_TO_PROCESS_TYPE = {
 }
 
 DEFAULT_SITEKEY = "0x4AAAAAAG_jpXIdDZYT0yVP"
-DEFAULT_LIST_PATH = "/storage/emulated/0/ListAccID.txt"
-
 AWEME_ID_RE = re.compile(r"/(?:video|photo)/(\d{6,})")
 SHORT_HOSTS = ("vm.tiktok.com", "vt.tiktok.com")
 
@@ -75,7 +73,57 @@ UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
 
 
-# ---------- helpers ----------
+# ================= Proxy helpers =================
+def _proxy_url():
+    """Đọc proxy từ env (entrypoint.sh của Tailscale export http://127.0.0.1:1056)."""
+    raw = (os.environ.get("AUTOTIK_PROXY_URL") or "").strip()
+    if not raw:
+        return None
+    user = (os.environ.get("AUTOTIK_PROXY_USER") or "").strip()
+    pwd = (os.environ.get("AUTOTIK_PROXY_PASS") or "").strip()
+    if user and pwd:
+        p = urllib.parse.urlparse(raw)
+        host = p.hostname or ""
+        netloc = f"{user}:{pwd}@{host}:{p.port}" if p.port else f"{user}:{pwd}@{host}"
+        return urllib.parse.urlunparse(p._replace(netloc=netloc))
+    return raw
+
+
+def _chrome_proxy_arg():
+    """Chromium không nhận user:pass trong --proxy-server -> strip credentials."""
+    proxy = _proxy_url()
+    if not proxy:
+        return None
+    p = urllib.parse.urlparse(proxy)
+    if p.scheme not in ("http", "https", "socks5", "socks4"):
+        return None
+    host = p.hostname or ""
+    if not host:
+        return None
+    return f"{p.scheme}://{host}:{p.port}" if p.port else f"{p.scheme}://{host}"
+
+
+class PreserveHeadersRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is not None:
+            for k, v in req.headers.items():
+                if k.lower().startswith("x-") and k not in new.headers:
+                    new.add_header(k, v)
+        return new
+
+
+def _build_opener(jar=None):
+    handlers = [PreserveHeadersRedirect()]
+    if jar is not None:
+        handlers.append(urllib.request.HTTPCookieProcessor(jar))
+    proxy = _proxy_url()
+    if proxy:
+        handlers.append(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
+    return urllib.request.build_opener(*handlers)
+
+
+# ================= URL / string helpers =================
 def extract_aweme_id(raw):
     if raw is None:
         return None
@@ -88,27 +136,6 @@ def extract_aweme_id(raw):
     if len(digits) >= 8:
         return digits
     return None
-
-
-def resolve_short_url(raw, timeout=20):
-    u = str(raw or "").strip()
-    if not u:
-        return u
-    try:
-        host = (urllib.parse.urlparse(u).hostname or "").lower()
-    except Exception:
-        host = ""
-    if host not in SHORT_HOSTS:
-        return u
-    req = urllib.request.Request(u, headers={"user-agent": UA})
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            final = r.geturl()
-        if extract_aweme_id(final):
-            return clean_video_link(final)
-    except Exception:
-        pass
-    return u
 
 
 def clean_username(raw):
@@ -124,6 +151,27 @@ def clean_video_link(raw):
     u = str(raw).strip()
     if "?" in u and ("tiktok.com/" in u):
         u = u.split("?")[0]
+    return u
+
+
+def resolve_short_url(raw, timeout=20):
+    u = str(raw or "").strip()
+    if not u:
+        return u
+    try:
+        host = (urllib.parse.urlparse(u).hostname or "").lower()
+    except Exception:
+        host = ""
+    if host not in SHORT_HOSTS:
+        return u
+    req = urllib.request.Request(u, headers={"user-agent": UA})
+    try:
+        with _build_opener().open(req, timeout=timeout) as r:
+            final = r.geturl()
+        if extract_aweme_id(final):
+            return clean_video_link(final)
+    except Exception:
+        pass
     return u
 
 
@@ -144,7 +192,7 @@ def is_termux():
             or os.path.isdir("/data/data/com.termux/files/usr"))
 
 
-# ---------- Turnstile solver ----------
+# ================= Turnstile solver =================
 def _capsolver_key():
     for name in ("CAPSOLVER_API_KEY", "CAPSOLVER_KEY"):
         v = (os.environ.get(name) or "").strip()
@@ -167,7 +215,7 @@ def _capsolver_key():
 def _http_json(url, payload, timeout=30):
     req = urllib.request.Request(url, data=json.dumps(payload).encode(), method="POST", headers={
         "content-type": "application/json", "accept": "application/json", "user-agent": UA})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
+    with _build_opener().open(req, timeout=timeout) as r:
         return json.loads(r.read().decode("utf-8", "replace"))
 
 
@@ -211,7 +259,6 @@ def _chrome_binary():
             os.path.join(prefix, "bin/chromium-browser"),
             os.path.join(prefix, "bin/chrome"),
         ]
-    # Môi trường Docker Debian/Ubuntu
     cands += ["/usr/bin/chromium", "/usr/bin/chromium-browser", "/usr/bin/google-chrome",
               "/usr/bin/google-chrome-stable"]
     for p in cands:
@@ -287,6 +334,32 @@ const r = f.getBoundingClientRect();
 return [r.x, r.y, r.width, r.height];
 })()"""
 
+_HC_BROWSER_JS = r"""
+window.__hc = null;
+if (!window.__hcHooked) {
+    window.__hcHooked = true;
+    const of = window.fetch;
+    window.fetch = function(input, init){
+        try {
+            const u = (typeof input === 'string') ? input : (input && input.url) || '';
+            const h = (init && init.headers) || {};
+            let val = null;
+            if (h instanceof Headers) val = h.get('X-Human-Check') || h.get('x-human-check');
+            else if (h && typeof h === 'object') val = h['X-Human-Check'] || h['x-human-check'];
+            if (val && u.indexOf('/api/') >= 0) {
+                window.__hc = val;
+                return Promise.resolve(new Response('{}', {status: 200, headers: {'content-type': 'application/json'}}));
+            }
+        } catch(e) {}
+        return of.apply(this, arguments);
+    };
+}
+const i = document.querySelector('#inputFieldEl') || document.querySelector('form input[type=text]');
+if (i) { i.focus(); i.value = 'nhatporn'; i.dispatchEvent(new Event('input', {bubbles:true})); }
+const b = document.querySelector('#searchFormEl button[type=submit]') || document.querySelector('form button[type=submit]');
+if (b) b.click();
+"""
+
 
 def _solve_nodriver(page_url, timeout=100, log=None):
     try:
@@ -307,6 +380,9 @@ def _solve_nodriver(page_url, timeout=100, log=None):
         a = []
         if ua:
             a.append("--user-agent=" + ua)
+        cproxy = _chrome_proxy_arg()
+        if cproxy:
+            a.append("--proxy-server=" + cproxy)
         a += [
             "--window-size=1440,1056",
             "--lang=en-US",
@@ -343,6 +419,7 @@ def _solve_nodriver(page_url, timeout=100, log=None):
             if b is not None:
                 try:
                     b.stop()
+                    await asyncio.sleep(1.0)
                 except Exception:
                     pass
 
@@ -456,7 +533,6 @@ def _solve_nodriver(page_url, timeout=100, log=None):
             if browser is not None:
                 try:
                     browser.stop()
-                    # Đợi Chromium thoát hẳn trước khi event loop đóng
                     await asyncio.sleep(1.0)
                 except Exception:
                     pass
@@ -481,10 +557,11 @@ def _solve_nodriver(page_url, timeout=100, log=None):
         except Exception:
             pass
 
+    # Quản lý event loop thủ công để tránh "Event loop is closed"
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
     try:
-        loop.run_until_complete(_main())
+        loop.run_until_complete(asyncio.wait_for(_main(), timeout=timeout + 60))
     except Exception:
         pass
     finally:
@@ -496,69 +573,68 @@ def _solve_nodriver(page_url, timeout=100, log=None):
                 loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
         except Exception:
             pass
+        # Đợi Chrome thoát hẳn trước khi đóng loop
+        try:
+            loop.run_until_complete(asyncio.sleep(1.5))
+        except Exception:
+            pass
         try:
             loop.close()
         except Exception:
             pass
+
     return result["tok"], result["cookies"]
-
-
-_HC_BROWSER_JS = r"""
-window.__hc = null;
-if (!window.__hcHooked) {
-    window.__hcHooked = true;
-    const of = window.fetch;
-    window.fetch = function(input, init){
-        try {
-            const u = (typeof input === 'string') ? input : (input && input.url) || '';
-            const h = (init && init.headers) || {};
-            let val = null;
-            if (h instanceof Headers) val = h.get('X-Human-Check') || h.get('x-human-check');
-            else if (h && typeof h === 'object') val = h['X-Human-Check'] || h['x-human-check'];
-            if (val && u.indexOf('/api/') >= 0) {
-                window.__hc = val;
-                return Promise.resolve(new Response('{}', {status: 200, headers: {'content-type': 'application/json'}}));
-            }
-        } catch(e) {}
-        return of.apply(this, arguments);
-    };
-}
-const i = document.querySelector('#inputFieldEl') || document.querySelector('form input[type=text]');
-if (i) { i.focus(); i.value = 'nhatporn'; i.dispatchEvent(new Event('input', {bubbles:true})); }
-const b = document.querySelector('#searchFormEl button[type=submit]') || document.querySelector('form button[type=submit]');
-if (b) b.click();
-"""
 
 
 def _solve_browser(page_url, timeout=120, log=None):
     if (os.environ.get("TURNSTILE_SOLVER") or "").strip().lower() == "capsolver":
         return None, []
+    if is_termux():
+        return _solve_nodriver(page_url, timeout=timeout, log=log)
     try:
-        from cloudflare_skip import solve
-        if log:
-            log("Turnstile: đang giải bằng cloudflare-skip (headless, không cần Xvfb)...")
-        clearance = solve(page_url)
-        cookies = clearance.get("cookies") or {}
-        ua = clearance.get("user_agent") or UA
-        # cloudflare-skip trả về token qua header X-Human-Check khi trang tự gọi API.
-        # Với AutoTik, ta cần token Turnstile; solve_turnstile trả về token trực tiếp.
+        from seleniumbase import sb_cdp
+    except Exception:
+        return _solve_nodriver(page_url, timeout=timeout, log=log)
+    sb = None
+    try:
+        kwargs = {"headless": True}
+        proxy = _proxy_url()
+        if proxy:
+            kwargs["proxy"] = proxy
         try:
-            from cloudflare_skip import solve_turnstile
-            tok = solve_turnstile(page_url)
-            if tok:
-                return tok, [{"name": k, "value": v, "domain": urllib.parse.urlparse(page_url).hostname, "path": "/"} for k, v in cookies.items()]
+            sb = sb_cdp.Chrome(**kwargs)
+        except TypeError:
+            # Bản SeleniumBase cũ không nhận proxy=
+            sb = sb_cdp.Chrome(headless=True)
+        sb.goto(page_url)
+        sb.sleep(2)
+        sb.execute_script(_HC_BROWSER_JS)
+        sb.sleep(2)
+        if log:
+            log("Turnstile: đang giải captcha (SeleniumBase headless)...")
+        try:
+            sb.solve_captcha()
         except Exception:
             pass
-        # Nếu không lấy được token, trả cookie để client dùng tiếp (một số trang chỉ cần cf_clearance)
-        if cookies:
-            # Cloudflare-skip không trả token X-Human-Check trực tiếp; cần lấy từ cookie hoặc header.
-            # Với TikFollowers, token nằm trong header X-Human-Check của response /api/.
-            # solve() đã giải challenge, nhưng token phải lấy lại từ trang.
-            # Fallback: dùng nodriver để lấy token từ fetch hook.
-            return _solve_nodriver(page_url, timeout=timeout, log=log)
-    except Exception as e:
-        if log:
-            log(f"cloudflare-skip lỗi: {e}")
+        end = time.time() + timeout
+        while time.time() < end:
+            tok = sb.execute_script("return window.__hc || null")
+            if tok:
+                try:
+                    cookies = [{"name": c.name, "value": c.value, "domain": c.domain,
+                                "path": getattr(c, "path", "/") or "/"} for c in sb.get_all_cookies()]
+                except Exception:
+                    cookies = []
+                return tok, cookies
+            time.sleep(0.5)
+    except Exception:
+        pass
+    finally:
+        if sb is not None:
+            try:
+                sb.quit()
+            except Exception:
+                pass
     return _solve_nodriver(page_url, timeout=timeout, log=log)
 
 
@@ -603,6 +679,8 @@ def mint_human_token(page_url, sitekey=None, log=None):
             if log:
                 log("Turnstile: đang giải qua CapSolver API...")
             tok = _solve_capsolver(page_url, sitekey or DEFAULT_SITEKEY)
+            if not tok and log:
+                log("CapSolver thất bại (kiểm tra key / credit)")
         if not tok and solver != "capsolver":
             tok, cookies = _solve_browser(page_url, log=log)
         if tok:
@@ -612,17 +690,7 @@ def mint_human_token(page_url, sitekey=None, log=None):
         return None
 
 
-# ---------- HTTP Client ----------
-class PreserveHeadersRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        new = super().redirect_request(req, fp, code, msg, headers, newurl)
-        if new is not None:
-            for k, v in req.headers.items():
-                if k.lower().startswith("x-") and k not in new.headers:
-                    new.add_header(k, v)
-        return new
-
-
+# ================= HTTP Client =================
 class Client:
     def __init__(self, site_key, kind="followers", label=""):
         cfg = SITES[site_key]
@@ -635,10 +703,7 @@ class Client:
         self.label = label
         self.sitekey = DEFAULT_SITEKEY
         self.jar = http.cookiejar.CookieJar()
-        self.opener = urllib.request.build_opener(
-            urllib.request.HTTPCookieProcessor(self.jar),
-            PreserveHeadersRedirect(),
-        )
+        self.opener = _build_opener(self.jar)
         self.token = None
         self.token_exp = 0.0
         self.last_headers = {}
@@ -647,10 +712,7 @@ class Client:
 
     def reset_session(self):
         self.jar = http.cookiejar.CookieJar()
-        self.opener = urllib.request.build_opener(
-            urllib.request.HTTPCookieProcessor(self.jar),
-            PreserveHeadersRedirect(),
-        )
+        self.opener = _build_opener(self.jar)
         self.token = None
         self.token_exp = 0.0
         self._hc_src = None
@@ -852,7 +914,7 @@ class Client:
         return last_status, last_data
 
 
-# ---------- API cho AutoTik-Lite ----------
+# ================= API cho AutoTik-Lite (main.py) =================
 def check_delivery(site_key, kind, timeout=12):
     path = PAGE_PATHS.get(site_key, {}).get(kind)
     if not path:
@@ -860,7 +922,7 @@ def check_delivery(site_key, kind, timeout=12):
     url = SITES[site_key]["base"] + path
     try:
         req = urllib.request.Request(url, headers={"user-agent": UA, "accept": "text/html"})
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with _build_opener().open(req, timeout=timeout) as r:
             html = r.read().decode("utf-8", "replace")
     except Exception:
         return None
@@ -871,7 +933,7 @@ def check_delivery(site_key, kind, timeout=12):
 
 
 def run_once(site_key, kind, target, is_video, log_cb=None):
-    """Gửi 1 lượt: search + process. Trả về dict kết quả."""
+    """Gửi 1 lượt: search + process. Trả về dict kết quả cho main.py."""
     client = Client(site_key, kind=kind, label=f"{site_key}:{kind}")
     try:
         status, data = client.process(target, kind=kind, is_video=is_video)
