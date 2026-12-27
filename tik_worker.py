@@ -516,44 +516,32 @@ if (b) b.click();
 def _solve_browser(page_url, timeout=120, log=None):
     if (os.environ.get("TURNSTILE_SOLVER") or "").strip().lower() == "capsolver":
         return None, []
-    if is_termux():
-        return _solve_nodriver(page_url, timeout=timeout, log=log)
     try:
-        from seleniumbase import sb_cdp
-    except Exception:
-        return _solve_nodriver(page_url, timeout=timeout, log=log)
-    sb = None
-    try:
-        sb = sb_cdp.Chrome(headless=True)
-        sb.goto(page_url)
-        sb.sleep(2)
-        sb.execute_script(_HC_BROWSER_JS)
-        sb.sleep(2)
+        from cloudflare_skip import solve
         if log:
-            log("Turnstile: đang giải captcha (SeleniumBase headless)...")
+            log("Turnstile: đang giải bằng cloudflare-skip (headless, không cần Xvfb)...")
+        clearance = solve(page_url)
+        cookies = clearance.get("cookies") or {}
+        ua = clearance.get("user_agent") or UA
+        # cloudflare-skip trả về token qua header X-Human-Check khi trang tự gọi API.
+        # Với AutoTik, ta cần token Turnstile; solve_turnstile trả về token trực tiếp.
         try:
-            sb.solve_captcha()
+            from cloudflare_skip import solve_turnstile
+            tok = solve_turnstile(page_url)
+            if tok:
+                return tok, [{"name": k, "value": v, "domain": urllib.parse.urlparse(page_url).hostname, "path": "/"} for k, v in cookies.items()]
         except Exception:
             pass
-        end = time.time() + timeout
-        while time.time() < end:
-            tok = sb.execute_script("return window.__hc || null")
-            if tok:
-                try:
-                    cookies = [{"name": c.name, "value": c.value, "domain": c.domain,
-                                "path": getattr(c, "path", "/") or "/"} for c in sb.get_all_cookies()]
-                except Exception:
-                    cookies = []
-                return tok, cookies
-            time.sleep(0.5)
-    except Exception:
-        pass
-    finally:
-        if sb is not None:
-            try:
-                sb.quit()
-            except Exception:
-                pass
+        # Nếu không lấy được token, trả cookie để client dùng tiếp (một số trang chỉ cần cf_clearance)
+        if cookies:
+            # Cloudflare-skip không trả token X-Human-Check trực tiếp; cần lấy từ cookie hoặc header.
+            # Với TikFollowers, token nằm trong header X-Human-Check của response /api/.
+            # solve() đã giải challenge, nhưng token phải lấy lại từ trang.
+            # Fallback: dùng nodriver để lấy token từ fetch hook.
+            return _solve_nodriver(page_url, timeout=timeout, log=log)
+    except Exception as e:
+        if log:
+            log(f"cloudflare-skip lỗi: {e}")
     return _solve_nodriver(page_url, timeout=timeout, log=log)
 
 
