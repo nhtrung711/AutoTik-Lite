@@ -17,3 +17,5 @@ scripts/*.pyc
 !requirements-server.txt
 !sb_runtime.py
 !chromium.sh
+!tik.py
+!tests/test_tik.py
