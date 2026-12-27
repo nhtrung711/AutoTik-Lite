@@ -1,6 +1,6 @@
 # AutoTik-Lite
 
-AutoTik-Lite dùng SeleniumBase trong Docker và Playwright cho bản Windows để quản lý ba tác vụ `follow`, `likes` và `views` trên **TikFollowers** và **TikFames**. Mỗi cặp website và tác vụ có lịch chạy riêng. Với `max_pages = 1`, mỗi tiến trình chỉ xử lý một tác vụ tại một thời điểm và tự đóng trình duyệt khi tất cả tác vụ đang chờ để tiết kiệm RAM.
+Docker mặc định chạy [tik.py](tik.py) với hai dịch vụ Northflank. Bản Windows vẫn dùng Playwright. Xem [cấu hình và cách quay lui](NORTHFLANK-TIK.md) trước khi triển khai. Tài liệu về giao diện trình duyệt, Discord và Telegram phía dưới áp dụng cho `python main.py`.
 
 [Northflank](#northflank) · [Proxy IP nhà (Tailscale)](#proxy-ip-nhà-qua-tailscale) · [Liveness Check](#liveness-check-trên-northflank) · [Discord](#discord-và-telegram-dự-phòng) · [Telegram](#theo-dõi-qua-telegram) · [Cảnh báo](#cảnh-báo-tác-vụ-chậm) · [Tài nguyên và thống kê ngày](#tài-nguyên-và-thống-kê-ngày) · [Cấu hình](#cấu-hình) · [AdBlock](#adblock) · [Đọc log](#đọc-log) · [Chờ Cloudflare](#chờ-cloudflare) · [Chẩn đoán popup](#chẩn-đoán-popup) · [Kiểm thử](#kiểm-thử) · [Docker Compose](#docker-compose) · [Windows](#windows)
 
@@ -10,7 +10,11 @@ AutoTik-Lite dùng SeleniumBase trong Docker và Playwright cho bản Windows đ
 
 Phương án vận hành chính sử dụng hai dịch vụ nền `autotik-lite` và `autotik-lite-2`. Sau khi các dịch vụ khởi động thành công, bạn có thể tắt máy cá nhân mà không cần chạy thêm Azure hay Windows.
 
-### Trình duyệt chính cho cả hai dịch vụ
+### Chạy tik.py
+
+Đặt `AUTOTIK_SITE=tikfollowers.com` cho `autotik-lite` và `AUTOTIK_SITE=tikfames.com` cho `autotik-lite-2`. Dùng lệnh mặc định của image. Xóa lệnh ghi đè `python main.py` nếu đã đặt. Mỗi dịch vụ dùng một replica và một volume riêng ở `/app/data`.
+
+### Chế độ trình duyệt dự phòng (python main.py)
 
 [Dockerfile](Dockerfile) đặt `AUTOTIK_BROWSER_ENGINE=seleniumbase` cho cả `autotik-lite` và `autotik-lite-2`. [sb_runtime.py](sb_runtime.py) chạy SeleniumBase Driver ở chế độ WebDriver tiêu chuẩn với Chromium và ChromeDriver cùng phiên bản từ Debian. Image dùng [requirements-server.txt](requirements-server.txt), không cài Playwright. Không ghi đè biến engine trên Northflank. Giữ `browser` bằng `chromium` trong config.
 
@@ -46,7 +50,7 @@ Script chỉ chọn **Not now** khi nhận diện được lời mời bật th�
 
 ### Thiết lập dịch vụ
 
-- Dùng [Dockerfile](./Dockerfile) ở thư mục gốc. Bản dựng tự cài Chromium và chạy kiểm thử mô phỏng. Lệnh khởi động mặc định là `python main.py`. Ứng dụng không mở cổng HTTP.
+- Dùng [Dockerfile](./Dockerfile) ở thư mục gốc. Bản dựng tự cài Chromium và chạy kiểm thử mô phỏng. Lệnh khởi động mặc định là `python tik.py`. Ứng dụng không mở cổng HTTP.
 - Với gói **0.2 vCPU / 512 MB RAM**, bắt đầu với `1` instance cho mỗi dịch vụ và `max_pages = 1`. Theo dõi mức RAM thực tế khi Chromium mở trang.
 - Để giữ lịch cục bộ, thống kê, thời hạn chờ HTTP 429 và ID tin nhắn Telegram qua các lần triển khai, gắn vùng lưu trữ riêng cho từng dịch vụ tại `/app/data` (cho phép UID `10001` ghi dữ liệu). Volume của Docker Compose không tự áp dụng trên Northflank.
 - Sau khi thay đổi biến môi trường, triển khai lại dịch vụ tương ứng và kiểm tra dòng `Website` trong log. Nếu sửa cấu hình đóng gói trong image, cần build lại.
@@ -60,7 +64,7 @@ Bảng dưới đây minh họa cách chia đều 6 tác vụ (khi bật đủ 3
 | `autotik-lite` | `tikfollowers.com` | `autotik-lite` | `Website: tikfollowers.com · 3 tác vụ` |
 | `autotik-lite-2` | `tikfames.com` | `autotik-lite-2` | `Website: tikfames.com · 3 tác vụ` |
 
-> **Lưu ý:** Nếu **không đặt** hoặc **để trống** `AUTOTIK_SITE`, tiến trình dùng toàn bộ danh sách `sites` trong [config.json](./config.json) (mỗi dịch vụ chạy cả 6 tác vụ). Chia theo tên miền giúp tránh chạy trùng, nhưng khi một dịch vụ dừng thì dịch vụ còn lại sẽ không tự chạy thay.
+> **Lưu ý:** `tik.py` yêu cầu khai báo một website. Riêng với `main.py`, nếu **không đặt** hoặc **để trống** `AUTOTIK_SITE`, tiến trình dùng toàn bộ danh sách `sites` trong [config.json](./config.json) (mỗi dịch vụ chạy cả 6 tác vụ). Chia theo tên miền giúp tránh chạy trùng, nhưng khi một dịch vụ dừng thì dịch vụ còn lại sẽ không tự chạy thay.
 
 ### Kiểm tra nhanh sau mỗi lần triển khai
 

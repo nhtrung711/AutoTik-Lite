@@ -38,8 +38,11 @@ RUN chmod 755 scripts entrypoint.sh && chmod 644 sb_runtime.py main.py discord_n
 USER runner
 
 RUN --network=none python main.py --test
+COPY --chmod=644 tik.py tests/test_tik.py ./
+RUN --network=none AUTOTIK_SITE=tikfollowers.com python tik.py --test && \
+    AUTOTIK_SITE=tikfames.com python tik.py --test && python test_tik.py
 
 ENV AUTOTIK_HEARTBEAT=1
 
 ENTRYPOINT ["/app/entrypoint.sh"]
-CMD ["python", "main.py"]
+CMD ["python", "tik.py"]

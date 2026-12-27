@@ -6,6 +6,7 @@ services:
     environment:
       - AUTOTIK_REDIS_URL
       - AUTOTIK_SITE
+      - AUTOTIK_KINDS
       - AUTOTIK_ADBLOCK
       - AUTOTIK_WEB_MODE
       - AUTOTIK_PROXY_URL
