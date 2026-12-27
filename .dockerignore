@@ -11,3 +11,4 @@
 !discord_notify.py
 !discord_channels.py
 !tik_worker.py
+!entrypoint.sh
