@@ -456,6 +456,8 @@ def _solve_nodriver(page_url, timeout=100, log=None):
             if browser is not None:
                 try:
                     browser.stop()
+                    # Đợi Chromium thoát hẳn trước khi event loop đóng
+                    await asyncio.sleep(1.0)
                 except Exception:
                     pass
 
@@ -479,10 +481,25 @@ def _solve_nodriver(page_url, timeout=100, log=None):
         except Exception:
             pass
 
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
     try:
-        asyncio.run(_main())
+        loop.run_until_complete(_main())
     except Exception:
         pass
+    finally:
+        try:
+            pending = [t for t in asyncio.all_tasks(loop) if not t.done()]
+            for t in pending:
+                t.cancel()
+            if pending:
+                loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+        except Exception:
+            pass
+        try:
+            loop.close()
+        except Exception:
+            pass
     return result["tok"], result["cookies"]
 
 
