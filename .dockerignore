@@ -10,12 +10,4 @@
 !coordinator.py
 !discord_notify.py
 !discord_channels.py
-!entrypoint.sh
-
-scripts/__pycache__/
-scripts/*.pyc
-!requirements-server.txt
-!sb_runtime.py
-!chromium.sh
-!tik.py
-!tests/test_tik.py
+!tik_worker.py
