@@ -1,3 +1,4 @@
 redis==5.3.1
 nodriver
 seleniumbase
+cloudflare-skip
